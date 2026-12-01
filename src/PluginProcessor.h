@@ -131,6 +131,13 @@ private:
     std::array<SlotAtomic, kMatrixSlots> slotsA;
     std::atomic<bool> killRequested { false };
 
+    // 1.0.3: host resets and Kill never cut sounding tails with a click.
+    std::atomic<bool> hostResetPending { false };   // set by reset() on any thread
+    bool clearPending = false;                      // fade to dry, clear, fade back in
+    bool clearFadeIn = false;                       // the fade back in after a clear (60 ms)
+    bool wasPlaying = false;
+    static constexpr float kSilence = 3.0e-5f;      // below this nothing audible can click (-90 dBFS)
+
     // Parameter access (looked up once).
     std::array<std::atomic<float>*, kNumParams> raw {};
     std::array<juce::NormalisableRange<float>, kNumParams> ranges;

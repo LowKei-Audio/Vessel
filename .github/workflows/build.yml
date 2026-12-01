@@ -220,6 +220,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Vessel ${{ steps.version.outputs.value }}
           files: installer/Output/*.exe
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
 
       - name: Upload screenshots and logs

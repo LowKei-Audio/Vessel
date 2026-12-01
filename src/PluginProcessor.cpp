@@ -85,6 +85,8 @@ void VesselProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     drift.reset();
     shatterRamp = 0.0f;
     lastOutPeak = 0.0f;
+    hostResetPending = false;
+    clearPending = clearFadeIn = wasPlaying = false;
 
     // Prime every engine with the current settings so nothing glides from zero.
     dsp::Transport t;
@@ -95,8 +97,12 @@ void VesselProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
 void VesselProcessor::reset()
 {
-    chain.reset();   // host stop / seek: clear rings, echoes and tails
-    output.reset();
+    // Hosts call this on stop, seek and loop restarts (VST3 setProcessing, CLAP
+    // reset), often while the tails are still sounding and from any thread.
+    // 1.0.2 cleared every buffer here: a hard cut, heard as static. Now the audio
+    // thread decides at its next block (see processBlock): a clean reset from
+    // silence; under sound the tails ring on, or fade out with Clear on Stop.
+    hostResetPending.store (true, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +224,7 @@ void VesselProcessor::applyPatchState (const ValueTree& src, bool notifyHost)
     // Through the host-notifying path, so automation and undo stay in sync.
     for (int i = 0; i < kNumParams; ++i)
     {
+        if (i == idx (P::clearStop)) continue;   // a setting, not part of a sound: presets, Pour Me and A/B keep it
         const auto child = src.getChildWithProperty ("id", def (i).id);
         setParamReal (i, child.isValid() ? (float) child.getProperty ("value") : def (i).def);
     }
@@ -299,7 +306,7 @@ void VesselProcessor::updateSound() noexcept
     // keep the old settings and fade first, rather than letting a block play half-old,
     // half-new settings or retune a ringing body in one sample.
     const auto change = soundGate.current();
-    if (! holdingSound && change != seenSoundChange)
+    if (! holdingSound && (change != seenSoundChange || clearPending))
     {
         holdingSound = true;
         transitionTarget = 1.0f;
@@ -313,6 +320,15 @@ void VesselProcessor::updateSound() noexcept
         // clearing them clicks on the way back in); the gain stages snap, unheard.
         seenSoundChange = change;
         holdingSound = false;
+        if (clearPending)
+        {
+            // Kill / Clear on Stop: empty every ring, echo and tail while fully dry,
+            // then come back in more gently (60 ms) so the plain input never ticks.
+            chain.reset();
+            output.reset();
+            clearPending = false;
+            clearFadeIn = true;
+        }
         takeSound();
         inGainS.snapTo (Decibels::decibelsToGain (cur[(size_t) idx (P::inGain)]));
         output.snapOnNextParams();
@@ -329,7 +345,8 @@ float VesselProcessor::advanceTransition() noexcept
 {
     if (transition != transitionTarget)
         transition = transitionTarget > transition ? std::min (transitionTarget, transition + transitionOut)
-                                                   : std::max (transitionTarget, transition - transitionIn);
+                                                   : std::max (transitionTarget, transition - (clearFadeIn ? 0.5f * transitionIn : transitionIn));
+    if (transition <= 0.0f && transitionTarget <= 0.0f) clearFadeIn = false;
     swapHold = transition >= 1.0f ? std::min (swapHold + 1, swapHoldSamples) : 0;
     return transition * transition * (3.0f - 2.0f * transition);
 }
@@ -509,7 +526,15 @@ void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
     const int n = buffer.getNumSamples();
     for (int ch = numIn; ch < numOut; ++ch) buffer.clear (ch, 0, n);
     if (n == 0 || numOut == 0) return;
-    if (killRequested.exchange (false)) { chain.reset(); output.reset(); }
+    // Kill, host resets and Clear on Stop. From silence a clear is instant (nothing to
+    // click); under sound it rides the sound-change fade: dry, clear, back in.
+    {
+        const bool silent = lastOutPeak <= kSilence;
+        const bool clearOnStop = raw[(size_t) idx (P::clearStop)]->load (std::memory_order_relaxed) > 0.5f;
+        auto clear = [&] { if (silent) { chain.reset(); output.reset(); } else clearPending = true; };
+        if (killRequested.exchange (false)) clear();
+        if (hostResetPending.exchange (false, std::memory_order_acq_rel) && (silent || clearOnStop)) clear();
+    }
 
     // Tempo and position. When the host is stopped (or sends nothing, as in
     // the standalone app) a free-running clock keeps synced effects moving.
@@ -532,6 +557,12 @@ void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
     t.sampleRate = sampleRateHz;
     t.playing = playing && hasPpq;
     t.ppq = t.playing ? hostPpq : freePpq;
+
+    // Clear on Stop also covers hosts that stop without calling reset().
+    if (wasPlaying && ! t.playing && lastOutPeak > kSilence
+        && raw[(size_t) idx (P::clearStop)]->load (std::memory_order_relaxed) > 0.5f)
+        clearPending = true;
+    wasPlaying = t.playing;
 
     // Playhead jumps: a loop wrapping round, a locate, or play starting somewhere other
     // than where the clock was heading (the free clock keeps running while stopped).

@@ -167,6 +167,9 @@ const std::vector<ParamDef>& table()
         F (P::envGain,    "env_gain",    "Envelope Sensitivity", "Sensitivity", -12, 24, 6, 0, U::db, false, "Boosts the envelope for quiet sources"),
         F (P::driftRate,  "drift_rate",  "Drift Rate", "Rate", 0.02f, 20, 0.5f, 1.0f, U::hz, true, "How often Drift picks a new random value"),
         F (P::driftSmooth, "drift_smooth", "Drift Smooth", "Smooth", 0, 1, 0.7f, 0, U::pct, false, "Stepped (0%) to gliding (100%)"),
+        // 1.0.3 -------------------------------------------------------------------------------------
+        B (P::clearStop, "clear_stop", "Clear on Stop", "Clear on Stop", false,
+           "When your DAW stops, fade the tails out instead of letting them ring"),
     };
     return t;
 }
@@ -257,7 +260,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     {
         const auto& d = def (i);
         const float dflt = hostDefault (i);
-        const ParameterID pid { d.id, 1 };
+        const ParameterID pid { d.id, i >= idx (P::clearStop) ? 2 : 1 };   // 2: added in 1.0.3
         switch (d.kind)
         {
             case Kind::flt:

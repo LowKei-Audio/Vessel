@@ -304,6 +304,30 @@ int checkState()
         std::printf ("randomizer (25 seeds): %s\n", bad == 0 ? "ok" : "FAILED");
     }
 
+    // Clear on Stop (1.0.3) is a setting, not part of a sound: presets, Pour Me and A/B
+    // keep it, and a project restores it.
+    {
+        VesselProcessor p;
+        auto on = [&] (VesselProcessor& q) { return q.apvts.getRawParameterValue ("clear_stop")->load() > 0.5f; };
+        setParam (p, P::clearStop, 1.0f);
+        int bad = 0;
+        p.presets.load (3);        if (! on (p)) { std::printf ("  preset load turned Clear on Stop off\n"); ++bad; }
+        p.presets.randomize (7);   if (! on (p)) { std::printf ("  Pour Me turned Clear on Stop off\n"); ++bad; }
+        p.presets.selectSlot (1);  if (! on (p)) { std::printf ("  A/B turned Clear on Stop off\n"); ++bad; }
+        p.presets.selectSlot (0);  if (! on (p)) { std::printf ("  A/B back turned Clear on Stop off\n"); ++bad; }
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        VesselProcessor q;
+        q.setStateInformation (mb.getData(), (int) mb.getSize());
+        if (! on (q)) { std::printf ("  a project did not restore Clear on Stop\n"); ++bad; }
+        setParam (p, P::clearStop, 0.0f);
+        p.getStateInformation (mb);
+        q.setStateInformation (mb.getData(), (int) mb.getSize());
+        if (on (q)) { std::printf ("  a project did not restore Clear on Stop off\n"); ++bad; }
+        failures += bad;
+        std::printf ("Clear on Stop kept by presets, Pour Me and A/B, restored by projects: %s\n", bad == 0 ? "ok" : "FAILED");
+    }
+
     std::printf ("%d state check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;
 }
@@ -684,7 +708,128 @@ int checkChangeTime()
     }
     const double ms = samples / 48.0;
     std::printf ("sound change time: %.1f ms from load to fully in (limit 64)\n", ms);
-    return started && ms <= 64.0 ? 0 : 1;
+
+    // (1.0.3) A clear over sound (Kill, Clear on Stop): fade to dry, clear, back in over
+    // 60 ms. README and the release notes promise about 80 ms.
+    for (int b = 0; b < 200; ++b) { tone.fill (buf); proc.processBlock (buf, midi); }
+    proc.requestKill();
+    int clearSamples = 0;
+    bool clearStarted = false;
+    for (int b = 0; b < 400; ++b)
+    {
+        tone.fill (buf);
+        proc.processBlock (buf, midi);
+        clearSamples += block;
+        clearStarted = clearStarted || proc.getSoundTransition() > 0.0f;
+        if (clearStarted && proc.getSoundTransition() == 0.0f) break;
+    }
+    const double clearMs = clearSamples / 48.0;
+    std::printf ("clear time: %.1f ms from Kill to fully back in (limit 96)\n", clearMs);
+    return started && ms <= 64.0 && clearStarted && clearMs <= 96.0 ? 0 : 1;
+}
+
+// (1.0.3) Host resets and Kill over sound. Hosts call reset() on stop, seek and loop
+// restarts (VST3 setProcessing, CLAP reset), often while the tails ring; 1.0.2
+// cleared every buffer there, a hard cut heard as static. Events:
+//   0 host reset (Clear on Stop off: the tails ring on)
+//   1 Kill
+//   2 host reset with Clear on Stop (fade to dry, clear, fade back in)
+//   3 transport stop with Clear on Stop and no reset (hosts that never call it)
+// The event is compared with the same preset settled before it and after it, and
+// with the plain input: a clear passes the dry tone through for a moment, and a
+// dry signal is never a click (a dark preset can be gentler than its own input).
+constexpr float kResetLimit = 1.25f;
+const char* const kResetNames[] = { "host reset", "Kill", "reset + Clear on Stop", "stop + Clear on Stop" };
+
+float plainToneSharpness()
+{
+    SoftTone t;
+    juce::AudioBuffer<float> b (2, 48000);
+    t.fill (b);
+    Recorder r;
+    r.add (b);
+    return sharpest (r.bend(), 480, 48000);
+}
+
+std::vector<float> resetRender (int presetIndex, int kind);
+
+// The event's sharpest bend relative to the preset's own sound: settled before and
+// after the event, and the same moment of a control render with no event at all (a
+// preset's evolving texture, such as Choir in a Jar, can be sharper there than in
+// the second before). A host reset with Clear on Stop off changes nothing: 1.00.
+float resetSpike (int presetIndex, int kind, float toneSharpness)
+{
+    const int block = 512, at = 192 * block, post = 192 * block;
+    const auto d = resetRender (presetIndex, kind);
+    const auto c = resetRender (presetIndex, -1);
+    const float own = std::max ({ sharpest (d, at - at / 2, at - block),           // the sound before
+                                  sharpest (d, at + 24 * block, at + post - block), // and settled after
+                                  sharpest (c, at - 16, at + 24 * block) });        // and with no event
+    const float m = sharpest (d, at - 16, at + 24 * block);
+    return std::min (m / (own + 1.0e-6f), m / std::max (1.0e-6f, toneSharpness));
+}
+
+std::vector<float> resetRender (int presetIndex, int kind)
+{
+    VesselProcessor proc;
+    TestPlayHead head;
+    head.playing = true;
+    proc.setPlayHead (&head);
+    const int block = 512, pre = 192 * block, post = 192 * block;   // 2 s each side
+    proc.presets.load (presetIndex);
+    proc.prepareToPlay (48000.0, block);
+    if (kind >= 2) setParam (proc, P::clearStop, 1.0f);
+    SoftTone tone;
+    Recorder rec;
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> buf (2, block);
+    for (int pos = 0; pos < pre + post; pos += block)
+    {
+        if (pos == pre)
+        {
+            if (kind == 0 || kind == 2) proc.reset();
+            if (kind == 1) proc.requestKill();
+            if (kind == 3) head.playing = false;   // kind -1: no event (control render)
+        }
+        tone.fill (buf);
+        proc.processBlock (buf, midi);
+        rec.add (buf);
+        if (head.playing) head.ppq += block * 2.0 / 48000.0;
+    }
+    if (const char* f = std::getenv ("VX_RESET_DUMP"))
+        if (auto* fp = std::fopen ((juce::String (f) + juce::String (kind) + ".raw").toRawUTF8(), "wb"))
+        { std::fwrite (rec.l.data(), sizeof (float), rec.l.size(), fp); std::fclose (fp); }
+    return rec.bend();
+}
+
+int checkResets()
+{
+    VesselProcessor probe;
+    const auto& entries = probe.presets.getEntries();
+    const float tone = plainToneSharpness();
+    float worst[4] = {};
+    int fails = 0, presets = 0;
+    for (int i = 0; i < entries.size(); ++i)
+    {
+        if (entries[i].factoryIndex < 0) continue;
+        ++presets;
+        float r[4];
+        bool bad = false;
+        for (int k = 0; k < 4; ++k)
+        {
+            r[k] = resetSpike (i, k, tone);
+            worst[k] = std::max (worst[k], r[k]);
+            bad = bad || ! (r[k] < kResetLimit);   // NaN fails too
+        }
+        fails += bad ? 1 : 0;
+        if (bad || verboseStatic())
+            std::printf ("  %-4s %-22s reset %6.2f  Kill %6.2f  reset+clear %6.2f  stop+clear %6.2f\n",
+                         bad ? "FAIL" : "ok", entries[i].name.toRawUTF8(), r[0], r[1], r[2], r[3]);
+    }
+    std::printf ("host reset / Kill: %d of %d presets clicked, worst", fails, presets);
+    for (int k = 0; k < 4; ++k) std::printf ("%s %s %.2f", k ? "," : "", kResetNames[k], worst[k]);
+    std::printf (" (limit %.2f)\n", kResetLimit);
+    return fails;
 }
 
 int checkStatic()
@@ -721,6 +866,7 @@ int checkStatic()
     std::printf ("Seal/Shatter: %d of %d presets clicked, worst Seal %.2f, worst Shatter %.2f (limit 1.5)\n",
                  toggleFails, presets, worstSeal, worstShatter);
     fails += wrapFails + toggleFails;
+    fails += checkResets();
     std::printf ("%s\n", fails == 0 ? "STATIC CHECK PASSED" : "STATIC CHECK FAILED");
     return fails == 0 ? 0 : 1;
 }
@@ -929,6 +1075,14 @@ int main (int argc, char** argv)
     if (mode == "presets") return checkPresets();
     if (mode == "state")   return checkState();
     if (mode == "static")  return checkStatic();
+    if (mode == "static-times") return checkChangeTime();
+    if (mode == "static-resets") return checkResets() == 0 ? 0 : 1;
+    if (mode == "static-reset-one" && argc > 3)
+    {
+        const float r = resetSpike (juce::String (argv[2]).getIntValue(), juce::String (argv[3]).getIntValue(), plainToneSharpness());
+        std::printf ("%.3f\n", r);
+        return 0;
+    }
     if (mode == "static-pair" && argc > 3)
         return staticPair (juce::String (argv[2]).getIntValue(), juce::String (argv[3]).getIntValue());
     if (mode == "static-render" && argc > 3)

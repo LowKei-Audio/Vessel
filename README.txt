@@ -9,7 +9,9 @@ Vessel is a resonant-body effect from LowKei Audio. Whatever you feed it (drums,
 - Hosts: Serato Studio, FL Studio and Ableton Live load the VST3. FL Studio, Bitwig Studio and Reaper also load the CLAP.
 - Views: Easy (play every preset in seconds) and Pro (every stage, the modulation matrix and global settings).
 - Presets: 51 factory presets in 11 categories, each with its four macros assigned.
-- Version: 1.0.2
+- Version: 1.0.3
+
+1.0.3 removes the static heard when your DAW stops, seeks or loops while Vessel is ringing. Hosts reset a plug-in at those moments (Serato Studio does it on every loop restart), and Vessel used to clear its rings, echoes and tails right there, which made a loud click. Now the tails ring on naturally. If you would rather they fade out when you press stop, turn on the new Clear on Stop switch on the GLOBAL page. Every preset sounds exactly as it did in 1.0.2, and your projects and presets are unchanged.
 
 1.0.2 removes the clicks and static heard in Serato Studio when you switch presets, use Pour Me or A/B, or load a project while audio is playing, and when a loop restarts. A sound change now fades briefly to your dry signal, swaps every setting at once and fades the new sound in, all within about 50 ms. Synced movement eases onto the new position when a loop wraps instead of jumping. It also removes clicks when Liquid, Echo, Echo Ping-Pong, Pour Low Cut or Bass Mono are switched while playing. Once a preset settles it sounds the same as before, and your projects and presets are unchanged.
 
@@ -20,7 +22,7 @@ Vessel is a resonant-body effect from LowKei Audio. Whatever you feed it (drums,
 INSTALL (WINDOWS)
 -----------------
 
-1. Download Vessel-1.0.2-Windows-Setup.exe from the repository's Releases page.
+1. Download Vessel-1.0.3-Windows-Setup.exe from the repository's Releases page.
 2. Run it and choose VST3 and CLAP plug-ins and standalone app or Plug-ins only. The installer places the VST3 in C:\Program Files\Common Files\VST3 and the CLAP in C:\Program Files\Common Files\CLAP, the standard folders every supported DAW scans, and adds Start menu shortcuts for the app and this guide.
 3. Rescan in your DAW:
 
@@ -143,7 +145,7 @@ GLOBAL page
 
   Levels & Output:  Input, Output, Mix, Width (0 to 200%), Bass Mono (keeps lows mono for club systems), Delta (hear only what Vessel adds) and the Safety Limiter (-0.3 dBFS ceiling, on by default).
   Performance:  Shatter Ramp time (20 ms to 8 s), Shatter Depth, and Seal Space Too.
-  Tempo & Random:  Free Tempo (used when the host sends none, such as in the standalone app) and Seed (same seed = same cracks, currents and random patterns every time).
+  Tempo & Random:  Free Tempo (used when the host sends none, such as in the standalone app), Seed (same seed = same cracks, currents and random patterns every time) and Clear on Stop. With it off (the default), rings, echoes and tails keep sounding when your DAW stops, seeks or loops. With it on, they fade out smoothly when you stop. Presets, Pour Me and A/B leave this switch as it is, and your project remembers it.
 
 
 
@@ -169,9 +171,9 @@ The plugins are written to build/src/Vessel_artefacts/Release/VST3/ and .../Rele
 
 To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then from the repository root:
 
-    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.2 /DBuildDir=..\build installer\Vessel.iss
+    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.3 /DBuildDir=..\build installer\Vessel.iss
 
-The installer is written to installer\Output\. To publish a release, either push a tag such as v1.0.2 (it must match the version in CMakeLists.txt), or push the commit to the release branch: CI builds and verifies it, then creates the v<version> tag and the GitHub Release itself (it refuses a version that is already released).
+The installer is written to installer\Output\. To publish a release, either push a tag such as v1.0.3 (it must match the version in CMakeLists.txt), or push the commit to the release branch: CI builds and verifies it, then creates the v<version> tag and the GitHub Release itself (it refuses a version that is already released).
 
 Verification
 ~~~~~~~~~~~~
@@ -180,7 +182,7 @@ The Build workflow runs on pushes to dev and release, on version tags and on dem
 
   DSP tests (vessel_tests):  Note and Chord tuning land on the right frequencies; white noise comes out peaked at the tuned modes; Fill lowers the vessel by the right amount; Seal holds the ring while an open vessel dies away; every material and tuning stays finite and bounded at extreme settings; Pour drive keeps its level; Fracture, Echo and Liquid stay bounded; all stages off is bit-exact; switching stages never clicks; the Echo Return loop at maximum always decays; the limiter holds its ceiling; CPU with every stage on (about 3% of one core measured). Static regression tests (StaticTests.cpp): one per cause of the 1.0.1 clicks, each failing on 1.0.1.
   State checks (vessel_check state):  Save/restore of parameters and the matrix (byte-identical on reload); Shatter and macros reaching the engines; Seal holding the ring in the real processor; undo; 25 random vessels all safe; preset data integrity.
-  Static check (vessel_check static):  No clicks or static, measured on the real plug-in over a held tone: every factory preset, six Pour Me patches, A/B and a project load switched while playing (never sharper than either sound on its own); every preset through a loop wrap and a restart over sound; SEAL and SHATTER pressed and released on every preset; a sound change complete within 64 ms (50.7 ms measured). Vessel 1.0.1 fails it (up to 148x on preset switches, 300x on a loop).
+  Static check (vessel_check static):  No clicks or static, measured on the real plug-in over a held tone: every factory preset, six Pour Me patches, A/B and a project load switched while playing (never sharper than either sound on its own); every preset through a loop wrap and a restart over sound; SEAL and SHATTER pressed and released on every preset; a sound change complete within 64 ms (50.7 ms measured). Vessel 1.0.1 fails it (up to 148x on preset switches, 300x on a loop). Since 1.0.3 it also plays every preset through a host reset (tails ring on, compared with the same moment without one), KILL, and a reset and a transport stop with Clear on Stop (fade, clear and back in within 96 ms; 81.3 ms measured); Vessel 1.0.2 fails it (46 of 51 presets, up to 284x).
   Preset check (vessel_check presets):  Every factory preset as saved, with Shatter engaged and with all four macros at 100%: finite, under the ceiling, within a sane level of dry, with decaying tails.
   pluginval, strictness 10:  State save/restore, automation, thread safety, parameter fuzzing and bus layouts.
   Steinberg VST3 validator:  Official VST3 conformance.
@@ -228,4 +230,5 @@ TROUBLESHOOTING
   Hardly any ring on a sound:  Turn up Body Mix or Decay, or change Excite: Noise rings the body on almost anything; Hits only on attacks.
   SEAL holds silence:  Seal holds what is already ringing. Engage it while the vessel is singing, not after it has died away.
   Synced effects don't follow the tempo in the standalone app:  The app has no song tempo; set Free Tempo on the GLOBAL page.
+  The ring keeps sounding after I press stop:  That is the default, so tails never cut off with a click. Turn on Clear on Stop on the GLOBAL page to have them fade out when you stop.
   Interface too big or too small:  Drag the bottom-right corner (70% to 200%). The size is saved with your project.

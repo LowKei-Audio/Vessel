@@ -450,7 +450,7 @@ public:
                          store.knob (P::bassMono, g), store.labelledLed (P::delta, g), store.labelledLed (P::limiter, g) });
         perform.addRow ({ store.knob (P::shatterTime, theme::shatter), store.knob (P::shatterDepth, theme::shatter),
                           store.labelledLed (P::sealSpace, theme::ice) });
-        timing.addRow ({ store.knob (P::tempo, g), store.knob (P::seed, g) });
+        timing.addRow ({ store.knob (P::tempo, g), store.knob (P::seed, g), store.labelledLed (P::clearStop, g) });
         for (auto* x : { &levels, &perform, &timing, &about }) addAndMakeVisible (x);
         about.addRow ({ &aboutText });
         aboutText.setText ("Vessel " JucePlugin_VersionString "  -  LowKei Audio\n\n"
