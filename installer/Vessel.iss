@@ -47,18 +47,24 @@ Name: "vst3"; Description: "VST3 plug-in (Serato Studio, FL Studio, Ableton Live
 Name: "clap"; Description: "CLAP plug-in (FL Studio, Bitwig Studio, Reaper)"; Types: full plugins custom
 Name: "standalone"; Description: "Standalone app (no DAW needed)"; Types: full
 
+; Remove the README that earlier versions installed; the User Guide replaces it
+[InstallDelete]
+Type: files; Name: "{app}\README.pdf"
+Type: files; Name: "{app}\README.txt"
+Type: files; Name: "{group}\Vessel README.lnk"
+
 [Files]
 ; The VST3 is a bundle folder; copy the whole folder, not just the inner DLL.
 Source: "{#Artefacts}\VST3\Vessel.vst3\*"; DestDir: "{commoncf64}\VST3\Vessel.vst3"; Components: vst3; Flags: ignoreversion recursesubdirs createallsubdirs
 ; CLAP is a single file in the shared CLAP folder.
 Source: "{#Artefacts}\CLAP\Vessel.clap"; DestDir: "{commoncf64}\CLAP"; Components: clap; Flags: ignoreversion
 Source: "{#Artefacts}\Standalone\Vessel.exe"; DestDir: "{app}"; Components: standalone; Flags: ignoreversion
-Source: "..\docs\README.pdf"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
+Source: "..\docs\Vessel_User_Guide.pdf"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\Vessel_User_Guide.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
 [Icons]
 Name: "{group}\Vessel"; Filename: "{app}\Vessel.exe"; Components: standalone
-Name: "{group}\Vessel README"; Filename: "{app}\README.pdf"
+Name: "{group}\Vessel User Guide"; Filename: "{app}\Vessel_User_Guide.pdf"
 Name: "{group}\Uninstall Vessel"; Filename: "{uninstallexe}"
 
 [UninstallDelete]
