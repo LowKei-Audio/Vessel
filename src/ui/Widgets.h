@@ -4,7 +4,7 @@
 //   PerformButton  - SEAL / SHATTER: HOLD (momentary) or LATCH (toggle), with
 //                    the live ramp shown as a rising fill
 //   PerformModeSwitch - the HOLD | LATCH selector under a PerformButton
-//   MaterialPicker - eight one-click material tiles with small glyphs
+//   MaterialPicker - ten one-click material tiles with small glyphs (two rows)
 //   MacroBank      - the four macros, with how many targets each one moves
 //   StageSwitches  - one-click power for the six stages
 
@@ -52,7 +52,7 @@ class PerformButton : public juce::Component, public juce::SettableTooltipClient
 public:
     PerformButton (VesselProcessor& p, P param, juce::String title_, juce::String latchProperty, juce::Colour accentColour,
                    std::function<float()> rampSource, juce::String holdHint, juce::String tip)
-        : proc (p), title (std::move (title_)), latchProp (std::move (latchProperty)), accent (accentColour),
+        : proc (p), index (idx (param)), title (std::move (title_)), latchProp (std::move (latchProperty)), accent (accentColour),
           ramp (std::move (rampSource)), hint (std::move (holdHint))
     {
         auto* prm = p.apvts.getParameter (def (param).id);
@@ -62,9 +62,10 @@ public:
         setTooltip (tip);
     }
 
-    bool isLatch() const { return (bool) proc.apvts.state.getProperty (latchProp, false); }
+    bool isLatch() const { return ! momentary && (bool) proc.apvts.state.getProperty (latchProp, false); }
     void setLatch (bool l) { proc.apvts.state.setProperty (latchProp, l, nullptr); repaint(); }
     void setCompact (bool c) { compact = c; repaint(); }
+    void setMomentaryOnly (bool m) { momentary = m; }   // no Latch (the STRIKE pad)
 
     void tick()
     {
@@ -94,7 +95,7 @@ public:
         g.drawRoundedRectangle (r, 10.0f, engaged ? 2.0f : 1.2f);
 
         const bool lit = level > 0.55f;
-        auto t = r.reduced (8.0f);
+        auto t = r.reduced (r.getWidth() < 110.0f ? 2.0f : 8.0f, 8.0f);   // narrow pads need the room
         if (compact)
         {
             theme::legend (g, title, t, lit ? juce::Colour (0xff031214) : theme::text, juce::jmin (17.0f, r.getHeight() * 0.38f),
@@ -102,8 +103,8 @@ public:
             return;
         }
         theme::legend (g, title, t.removeFromTop (t.getHeight() * 0.6f), lit ? juce::Colour (0xff031214) : theme::text,
-                       juce::jmin (22.0f, r.getHeight() * 0.24f), juce::Justification::centredBottom, true, 0.24f);
-        theme::legend (g, isLatch() ? "Latch  -  click" : hint, t, lit ? juce::Colour (0xff031214) : theme::textDim, 10.5f,
+                       juce::jmin (22.0f, r.getHeight() * 0.24f, r.getWidth() * 0.15f), juce::Justification::centredBottom, true, 0.24f);
+        theme::legend (g, isLatch() ? "Latch  -  click" : hint, t, lit ? juce::Colour (0xff031214) : theme::textDim, juce::jmin (10.5f, r.getWidth() * 0.12f),
                        juce::Justification::centredTop);
     }
 
@@ -124,10 +125,15 @@ private:
     void showMenu()
     {
         juce::PopupMenu m;
-        m.addItem (1, "Hold (momentary)", true, ! isLatch());
-        m.addItem (2, "Latch (toggle)", true, isLatch());
+        if (! momentary)
+        {
+            m.addItem (1, "Hold (momentary)", true, ! isLatch());
+            m.addItem (2, "Latch (toggle)", true, isLatch());
+        }
+        midimenu::add (m, proc, index);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [this] (int r)
         {
+            if (r <= 0 || midimenu::handle (r, proc, index)) return;
             if (r == 1) setLatch (false);
             if (r == 2) setLatch (true);
             if (r > 0 && onModeChange) onModeChange();
@@ -135,12 +141,13 @@ private:
     }
 
     VesselProcessor& proc;
+    int index;
     juce::String title, latchProp;
     juce::Colour accent;
     std::function<float()> ramp;
     juce::String hint;
     std::unique_ptr<juce::ParameterAttachment> attachment;
-    bool engaged = false, compact = false;
+    bool engaged = false, compact = false, momentary = false;
     float level = 0.0f, pulse = 0.0f;
 };
 
@@ -221,7 +228,7 @@ public:
     }
 
 private:
-    static constexpr int kCols = 4;
+    static constexpr int kCols = 5;   // 1.1: ten materials, two rows of five
     juce::Rectangle<float> tile (int i) const
     {
         const float w = (float) getWidth() / kCols, h = (float) getHeight() / 2.0f;

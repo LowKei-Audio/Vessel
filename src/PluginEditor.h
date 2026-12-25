@@ -6,6 +6,7 @@
 #include "PluginProcessor.h"
 #include "ui/VesselLookAndFeel.h"
 #include "ui/PresetBar.h"
+#include "ui/PresetBrowser.h"
 #include "ui/Views.h"
 
 namespace vessel
@@ -89,6 +90,7 @@ public:
         void setView (bool pro);
         bool isPro() const noexcept { return pro; }
         void showProPage (int page);   // for snapshots
+        void showBrowser (bool show);
 
     private:
         VesselProcessor& proc;
@@ -97,6 +99,7 @@ public:
         EasyView easy;
         ProView proView;
         HintBar hint;
+        PresetBrowser browser;   // over the main area while open
         bool pro = false;
     };
 

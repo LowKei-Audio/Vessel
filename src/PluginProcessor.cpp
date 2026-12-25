@@ -24,7 +24,10 @@ constexpr ShatterMove kShatter[] = {
 VesselProcessor::VesselProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput  ("Input",  AudioChannelSet::stereo(), true)
-                          .withOutput ("Output", AudioChannelSet::stereo(), true)),
+                          .withOutput ("Output", AudioChannelSet::stereo(), true)
+                          // 1.1: optional and off by default, so hosts and projects that
+                          // never use a sidechain see the same layout as 1.0.
+                          .withInput  ("Key",    AudioChannelSet::stereo(), false)),
       apvts (*this, &undo, "VESSEL", createParameterLayout())
 {
     for (int i = 0; i < kNumParams; ++i)
@@ -47,10 +50,12 @@ VesselProcessor::VesselProcessor()
 
     presets.load (0);            // start on the Init preset
     undo.clearUndoHistory();     // loading Init is not an undoable edit
+    startTimerHz (30);           // MIDI Learn
 }
 
 VesselProcessor::~VesselProcessor()
 {
+    stopTimer();
     apvts.state.removeListener (this);
 }
 
@@ -59,7 +64,28 @@ bool VesselProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
     const auto& out = layouts.getMainOutputChannelSet();
     if (out != AudioChannelSet::mono() && out != AudioChannelSet::stereo())
         return false;
-    return layouts.getMainInputChannelSet() == out;
+    if (layouts.getMainInputChannelSet() != out)
+        return false;
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto key = layouts.getChannelSet (true, 1);
+        if (! key.isDisabled() && key != AudioChannelSet::mono() && key != AudioChannelSet::stereo())
+            return false;
+    }
+    return true;
+}
+
+void VesselProcessor::publishCompare (const ValueTree& other, bool bActive)
+{
+    // Every continuous knob of the other slot, normalised (missing values: the default).
+    for (int i = 0; i < kNumParams; ++i)
+    {
+        const auto child = other.isValid() ? other.getChildWithProperty ("id", def (i).id) : ValueTree();
+        const float real = child.isValid() ? (float) child.getProperty ("value") : def (i).def;
+        otherNorm[(size_t) i].store (ranges[(size_t) i].convertTo0to1 (jlimit (def (i).min, def (i).max, real)), std::memory_order_relaxed);
+    }
+    activeIsB.store (bActive);
+    hasOther.store (other.isValid());
 }
 
 void VesselProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
@@ -82,7 +108,9 @@ void VesselProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dry.setSize (2, samplesPerBlock);
     for (auto& l : lfos) l.reset();
     env.reset();
+    keyEnv.reset();
     drift.reset();
+    strikeFlash = 0.0f;
     shatterRamp = 0.0f;
     lastOutPeak = 0.0f;
     hostResetPending = false;
@@ -92,7 +120,7 @@ void VesselProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dsp::Transport t;
     t.sampleRate = sampleRate;
     t.bpm = cur[(size_t) idx (P::tempo)];
-    runControl (kControlBlock, 0.0f, t);
+    runControl (kControlBlock, 0.0f, 0.0f, t);
 }
 
 void VesselProcessor::reset()
@@ -224,7 +252,7 @@ void VesselProcessor::applyPatchState (const ValueTree& src, bool notifyHost)
     // Through the host-notifying path, so automation and undo stay in sync.
     for (int i = 0; i < kNumParams; ++i)
     {
-        if (i == idx (P::clearStop)) continue;   // a setting, not part of a sound: presets, Pour Me and A/B keep it
+        if (isSetting (i)) continue;   // a setting, not part of a sound: presets, Pour Me and A/B keep it
         const auto child = src.getChildWithProperty ("id", def (i).id);
         setParamReal (i, child.isValid() ? (float) child.getProperty ("value") : def (i).def);
     }
@@ -267,6 +295,10 @@ void VesselProcessor::getStateInformation (MemoryBlock& destData)
 {
     auto state = getPatchState();
     makeParamValuesReloadStable (state, apvts);
+    // 1.1 session state: the MIDI map, the pads' notes and the other A/B slot (for Morph).
+    midiLearn.writeState (state);
+    midiPads.writeState (state);
+    presets.writeCompare (state);
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -276,7 +308,30 @@ void VesselProcessor::setStateInformation (const void* data, int sizeInBytes)
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
         if (xml->hasTagName (stateGuard.stateType()))
         {
-            applyPatchState (ValueTree::fromXml (*xml), false);
+            auto tree = ValueTree::fromXml (*xml);
+            // Session state first, then out of the patch: it is not part of the sound.
+            midiLearn.readState (tree);
+            midiPads.readState (tree);
+            const auto compare = tree.getChildWithName ("COMPARE").createCopy();
+            for (const auto& tag : { lowkei::MidiLearn::kMidiMap, MidiPads::kNode, Identifier ("COMPARE") })
+                tree.removeChild (tree.getChildWithName (tag), nullptr);
+            {
+                // One sound change: the patch and Morph's other slot swap together.
+                lowkei::SoundChangeGate::Scope change (soundGate);
+                applyPatchState (tree, false);
+                if (MessageManager::getInstanceWithoutCreating() == nullptr || MessageManager::existsAndIsCurrentThread())
+                    presets.readCompare (compare);
+                else
+                {
+                    // The PresetManager lives on the message thread. Until it reads the saved
+                    // slot, Morph must not lean towards the previous project's.
+                    hasOther.store (false);
+                    MessageManager::callAsync ([safe = WeakReference<VesselProcessor> (this), compare]
+                    {
+                        if (safe != nullptr) safe->presets.readCompare (compare);
+                    });
+                }
+            }
             updateHostDisplay (ChangeDetails().withProgramChanged (true));
             MessageManager::callAsync ([safe = WeakReference<VesselProcessor> (this)]
             {
@@ -298,6 +353,20 @@ void VesselProcessor::takeSound() noexcept
         slotCur[(size_t) i] = { a.src.load (std::memory_order_relaxed), a.dst.load (std::memory_order_relaxed),
                                 a.amount.load (std::memory_order_relaxed) };
     }
+
+    // 1.1 A/B Morph: at the active slot's end nothing changes (the loop is skipped, so the
+    // sound is exactly the knobs'); otherwise every continuous knob moves towards the
+    // other slot. Switches and lists stay with the slot you picked.
+    const float morph = cur[(size_t) idx (P::abMorph)];
+    const float towards = ! hasOther.load() ? 0.0f : activeIsB.load() ? 1.0f - morph : morph;
+    if (towards > 0.0f)
+        for (int i = 0; i < kNumParams; ++i)
+        {
+            if (def (i).kind != Kind::flt || isSetting (i) || i == idx (P::tempo)) continue;
+            const float n = ranges[(size_t) i].convertTo0to1 (cur[(size_t) i]);
+            const float o = otherNorm[(size_t) i].load (std::memory_order_relaxed);
+            if (n != o) cur[(size_t) i] = ranges[(size_t) i].convertFrom0to1 (dsp::clamp01 (n + (o - n) * towards));
+        }
 }
 
 void VesselProcessor::updateSound() noexcept
@@ -353,7 +422,7 @@ float VesselProcessor::advanceTransition() noexcept
 
 // ---------------------------------------------------------------------------
 // Control block: sources -> matrix -> Shatter -> effective values -> engines.
-void VesselProcessor::runControl (int len, float inPeak, const dsp::Transport& t)
+void VesselProcessor::runControl (int len, float inPeak, float keyPeak, const dsp::Transport& t)
 {
     const auto seed = (std::uint32_t) cur[(size_t) idx (P::seed)];
 
@@ -374,7 +443,11 @@ void VesselProcessor::runControl (int len, float inPeak, const dsp::Transport& t
     {
         dsp::EnvParams ep { cur[(size_t) idx (P::envAttack)], cur[(size_t) idx (P::envRelease)],
                             cur[(size_t) idx (P::envGain)] };
-        srcVal[(int) Src::env] = env.advance (ep, inPeak, len, sampleRateHz);
+        // 1.1: the Envelope listens to what rings the vessel (Ring From), when a Key is connected.
+        const int ring = keyLive ? (int) cur[(size_t) idx (P::ringFrom)] : 0;
+        const float listen = ring == 1 ? keyPeak : ring == 2 ? std::max (inPeak, keyPeak) : inPeak;
+        srcVal[(int) Src::env] = env.advance (ep, listen, len, sampleRateHz);
+        srcVal[(int) Src::key] = keyEnv.advance (ep, keyPeak, len, sampleRateHz);
     }
     {
         const float rate = eff[(size_t) idx (P::driftRate)] > 0.0f ? eff[(size_t) idx (P::driftRate)] : cur[(size_t) idx (P::driftRate)];
@@ -392,7 +465,7 @@ void VesselProcessor::runControl (int len, float inPeak, const dsp::Transport& t
     }
 
     // Shatter: a smooth ramp in (Shatter Time), a quick fall back out.
-    const bool shatterOn = cur[(size_t) idx (P::shatter)] > 0.5f;
+    const bool shatterOn = cur[(size_t) idx (P::shatter)] > 0.5f || midiPads.active (MidiPads::shatter);
     const float sTime = std::max (0.02f, cur[(size_t) idx (P::shatterTime)]);
     const float step = (float) len / (float) sampleRateHz;
     shatterRamp = shatterOn ? std::min (1.0f, shatterRamp + step / sTime)
@@ -440,6 +513,7 @@ void VesselProcessor::runControl (int len, float inPeak, const dsp::Transport& t
     for (int l = 0; l < 2; ++l) uiLfo[l].store (srcVal[(int) Src::lfo1 + l], std::memory_order_relaxed);
     uiEnv.store (srcVal[(int) Src::env], std::memory_order_relaxed);
     uiDrift.store (srcVal[(int) Src::drift], std::memory_order_relaxed);
+    uiKeyLevel.store (keyPeak, std::memory_order_relaxed);
 
     pushEngineParams (t, len);
 }
@@ -482,10 +556,48 @@ void VesselProcessor::pushEngineParams (const dsp::Transport& t, int len)
     bd.slosh = liquidOn ? v (P::lqSlosh) : 0.0f;
     bd.turbulence = v (P::lqTurb);
     bd.sloshPhase = phase;
-    bd.seal = b (P::seal) ? 1.0f : 0.0f;
+    const bool sealOn = b (P::seal) || midiPads.active (MidiPads::seal);
+    bd.seal = sealOn ? 1.0f : 0.0f;
     bd.mix = v (P::bdMix);
     bd.seed = seed;
+
+    // 1.1 MIDI Tune: once you have played, the notes tune the vessel instead of the knobs.
+    int tunedNote = -1;
+    const int midiTune = i (P::midiTune);
+    if (midiTune == 1 && midiNotes.hasNote())
+    {
+        // Follow: the last note is the pitch (Free becomes Note), or the root of the chord.
+        tunedNote = midiNotes.lastNote();
+        if (bd.tune == dsp::TuneMode::free) bd.tune = dsp::TuneMode::note;
+    }
+    else if (midiTune == 2 && midiNotes.hasNote())
+    {
+        // Chord: the notes you played together are the modes.
+        tunedNote = midiNotes.lowestNote();
+        bd.tune = dsp::TuneMode::chord;
+        bd.played = midiNotes.playedChord();
+    }
+    if (tunedNote >= 0)
+    {
+        bd.root = tunedNote % 12;
+        bd.octave = jlimit (0, 8, tunedNote / 12 - 1);
+    }
+    uiTunedNote.store (tunedNote, std::memory_order_relaxed);
+    bd.ringFrom = keyLive ? i (P::ringFrom) : 0;
     chain.bodyE.setParams (bd, len);
+
+    // Strikes: MIDI notes (with velocity), the STRIKE pad's note, and the on-screen pad.
+    const bool padDown = b (P::strikePad);
+    float strikes = midiNotes.takeStrikes() + midiPads.takeStrikes() + (padDown && ! strikePadWasDown ? 1.0f : 0.0f);
+    strikePadWasDown = padDown;
+    if (strikes > 0.0f && v (P::noteStrike) > 0.0f && cp.on[dsp::body])
+    {
+        chain.bodyE.strike (strikes * v (P::noteStrike));
+        strikeFlash = 1.0f;
+        uiStrikes.fetch_add (1, std::memory_order_relaxed);
+    }
+    strikeFlash *= std::exp (-(float) len / (0.25f * (float) sampleRateHz));
+    uiStrike.store (strikeFlash, std::memory_order_relaxed);
 
     dsp::FractureParams fr;
     fr.crack = v (P::frCrack); fr.grit = v (P::frGrit); fr.fold = v (P::frFold); fr.shard = v (P::frShard);
@@ -508,7 +620,7 @@ void VesselProcessor::pushEngineParams (const dsp::Transport& t, int len)
     sp.mode = (dsp::ReverbMode) i (P::spMode);
     sp.size = v (P::spSize); sp.decaySec = v (P::spDecay); sp.predelayMs = v (P::spPredelay); sp.dampHz = v (P::spDamp);
     sp.lowCutHz = v (P::spLowCut); sp.shimmer = v (P::spShimmer); sp.modulation = v (P::spMod);
-    sp.freeze = b (P::seal) && b (P::sealSpace);
+    sp.freeze = sealOn && b (P::sealSpace);
     sp.mix = v (P::spMix);
     chain.spaceE.setParams (sp);
 
@@ -519,13 +631,34 @@ void VesselProcessor::pushEngineParams (const dsp::Transport& t, int len)
 }
 
 // ---------------------------------------------------------------------------
-void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
+void VesselProcessor::handleMidi (const MidiMessage& m) noexcept
+{
+    if (m.isController() && ! m.isAllNotesOff() && ! m.isAllSoundOff())
+    {
+        midiLearn.handleCc (m.getControllerNumber(), m.getControllerValue());
+        return;
+    }
+    if (midiPads.handle (m)) return;   // a pad's note (or another channel)
+    if (m.isNoteOn()) midiNotes.noteOn (m.getNoteNumber(), m.getFloatVelocity());
+    else if (m.isNoteOff()) midiNotes.noteOff (m.getNoteNumber());
+    else if (m.isAllNotesOff() || m.isAllSoundOff()) midiNotes.allOff();
+}
+
+void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
 {
     ScopedNoDenormals noDenormals;
-    const int numIn = getTotalNumInputChannels(), numOut = getTotalNumOutputChannels();
+    midiPads.syncMode();
+    auto nextMidi = midi.cbegin();
+    // Everything up to (not including) `before` acts now, so a note lands within 0.7 ms.
+    auto takeMidi = [&] (int before)
+    {
+        for (; nextMidi != midi.cend() && (*nextMidi).samplePosition < before; ++nextMidi) handleMidi ((*nextMidi).getMessage());
+    };
+    // 1.1: the main bus only (the Key bus is read separately, below).
+    const int numIn = getMainBusNumInputChannels(), numOut = getMainBusNumOutputChannels();
     const int n = buffer.getNumSamples();
     for (int ch = numIn; ch < numOut; ++ch) buffer.clear (ch, 0, n);
-    if (n == 0 || numOut == 0) return;
+    if (n == 0 || numOut == 0) { takeMidi (std::numeric_limits<int>::max()); midi.clear(); return; }
     // Kill, host resets and Clear on Stop. From silence a clear is instant (nothing to
     // click); under sound it rides the sound-change fade: dry, clear, back in.
     {
@@ -581,6 +714,18 @@ void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
     float* L = buffer.getWritePointer (0);
     float* R = numOut >= 2 ? buffer.getWritePointer (1) : nullptr;
 
+    // 1.1: the Key (sidechain) input, when the host has one connected.
+    const float* key[2] = { nullptr, nullptr };
+    if (getBusCount (true) > 1)
+        if (auto* bus = getBus (true, 1); bus != nullptr && bus->isEnabled())
+        {
+            const auto kb = getBusBuffer (buffer, true, 1);
+            for (int ch = 0; ch < std::min (2, kb.getNumChannels()); ++ch) key[ch] = kb.getReadPointer (ch);
+            if (key[1] == nullptr) key[1] = key[0];
+        }
+    keyLive = key[0] != nullptr;
+    uiKeyConnected.store (keyLive, std::memory_order_relaxed);
+
     float inPeakBlock = 0.0f, outPeak = 0.0f, grMin = 1.0f;
 
     for (int start = 0; start < n; start += kControlBlock)
@@ -591,6 +736,7 @@ void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
         float* r = R != nullptr ? R + start : monoR;
         if (R == nullptr) std::copy (l, l + len, monoR);
 
+        takeMidi (start + len);
         updateSound();
         inGainS.setTarget (Decibels::decibelsToGain (cur[(size_t) idx (P::inGain)]));
 
@@ -620,7 +766,24 @@ void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
         }
         inPeakBlock = std::max (inPeakBlock, pk);
 
-        runControl (len, pk, t);
+        // 1.1: the Key input at Key Gain, faded with the input during a sound change.
+        float keyL[kControlBlock], keyR[kControlBlock], kpk = 0.0f;
+        if (keyLive)
+        {
+            const float kg = Decibels::decibelsToGain (cur[(size_t) idx (P::keyGain)]);
+            for (int k = 0; k < len; ++k)
+            {
+                const float feed = fading ? kg * (1.0f - fade[k]) : kg;
+                keyL[k] = key[0][start + k] * feed;
+                keyR[k] = key[1][start + k] * feed;
+                kpk = std::max ({ kpk, std::abs (keyL[k]), std::abs (keyR[k]) });
+            }
+            chain.bodyE.setKeyInput (keyL, keyR, 1.0f);
+        }
+        else
+            chain.bodyE.setKeyInput (nullptr, nullptr, 0.0f);
+
+        runControl (len, pk, kpk, t);
         // Detectors: hold while fading out; from the swap, rise-only through the fade-in
         // and 150 ms beyond it, while the new settings' own smoothers are still gliding
         // (a level still rising after the fade read as a hit, Nov 2026).
@@ -628,6 +791,7 @@ void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
         else if (settleLeft > 0) settleLeft = std::max (0, settleLeft - len);
         chain.setDetectorMode (holdingSound ? 1 : (transition > 0.0f || settleLeft > 0) ? 2 : 0);
         chain.process (l, r, len, t);
+        chain.bodyE.setKeyInput (nullptr, nullptr, 0.0f);
         output.process (dl, dr, l, r, len);
         if (fading)
             for (int k = 0; k < len; ++k)
@@ -648,7 +812,7 @@ void VesselProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer&)
     uiInPeak.store (inPeakBlock, std::memory_order_relaxed);
     uiOutPeak.store (outPeak, std::memory_order_relaxed);
     uiGainReduction.store (grMin, std::memory_order_relaxed);
-    uiSeal.store (eff[(size_t) idx (P::seal)], std::memory_order_relaxed);
+    uiSeal.store (std::max (eff[(size_t) idx (P::seal)], midiPads.active (MidiPads::seal) ? 1.0f : 0.0f), std::memory_order_relaxed);
     uiBodyLevel.store (chain.bodyE.level(), std::memory_order_relaxed);
     uiFundamental.store (chain.bodyE.fundamentalHz(), std::memory_order_relaxed);
     for (int k = 0; k < dsp::kMaxModes; ++k)

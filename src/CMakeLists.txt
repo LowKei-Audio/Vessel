@@ -22,7 +22,7 @@ juce_add_plugin(Vessel
     PLUGIN_CODE              Vssl          # unique per plugin; never change once shipped
     FORMATS                  ${VESSEL_FORMATS}
     IS_SYNTH                 FALSE
-    NEEDS_MIDI_INPUT         FALSE
+    NEEDS_MIDI_INPUT         TRUE          # 1.1: MIDI Tune, Note Strike, the MIDI pads and MIDI Learn
     NEEDS_MIDI_OUTPUT        FALSE
     IS_MIDI_EFFECT           FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE

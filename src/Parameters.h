@@ -35,11 +35,15 @@ enum class P : int
     driftRate, driftSmooth,
     // ---- 1.0.3: fade the tails out when the host transport stops (a setting, not part of a sound)
     clearStop,
+    // 1.1 (appended: earlier projects and presets keep every index)
+    midiTune, noteStrike, strikePad, ringFrom, keyGain, abMorph,
     count
 };
 
 inline constexpr int kNumParams = (int) P::count;
 inline constexpr int idx (P p) noexcept { return (int) p; }
+/** Settings rather than part of a sound: presets, Pour Me and A/B leave them as they are. */
+inline constexpr bool isSetting (int i) noexcept { return i == idx (P::clearStop) || i == idx (P::abMorph); }
 
 enum class Kind { flt, boolean, choice, integer };
 enum class Unit { plain, pct, pctBipolar, db, hz, ms, sec, semis, cents, bpm };
@@ -66,7 +70,8 @@ int findParam (const juce::String& id);   // -1 if unknown
 namespace Choices
 {
     extern const juce::StringArray materials, tuneModes, notes, chords, excite, fracturePos, divisions,
-                                   spaceModes, lfoShapes;
+                                   spaceModes, lfoShapes,
+                                   midiTuneModes, ringSources;   // 1.1
 }
 
 // Text shown for a value of a parameter (used by the host and the UI).
@@ -88,7 +93,7 @@ extern const StageInfo kStages[kNumStages];
 
 // ---------------------------------------------------------------------------
 // Modulation sources for the matrix.
-enum class Src : int { none = 0, lfo1, lfo2, env, drift, macro1, macro2, macro3, macro4, count };
+enum class Src : int { none = 0, lfo1, lfo2, env, drift, macro1, macro2, macro3, macro4, key /* 1.1 */, count };
 inline constexpr int kNumSources = (int) Src::count;
 const juce::StringArray& sourceNames();
 inline bool isBipolar (Src s) noexcept { return s == Src::lfo1 || s == Src::lfo2 || s == Src::drift; }

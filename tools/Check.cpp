@@ -361,9 +361,10 @@ int snapshot (const juce::String& path, int width, const juce::String& view, int
     auto& content = editor->getContent();
     if (view.startsWith ("easy")) content.setView (false);
     else if (view == "vessel") content.showProPage (0);
-    else if (view == "fx") content.showProPage (1);
-    else if (view == "mod") content.showProPage (2);
-    else if (view == "global") content.showProPage (3);
+    else if (view == "play") content.showProPage (1);   // 1.1
+    else if (view == "fx") content.showProPage (2);
+    else if (view == "mod") content.showProPage (3);
+    else if (view == "global") content.showProPage (4);
     for (int k = 0; k < 4; ++k) content.tick();
 
     editor->setSize (width, width * VesselEditor::kDesignH / VesselEditor::kDesignW);
@@ -1061,6 +1062,419 @@ int renderOne (int presetIndex, const char* file)
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// play: the 1.1 features through the real processor (MIDI Tune, Note Strike, the
+// pads, MIDI Learn, the Key input, A/B Morph) and old projects opening with them off.
+bool setKeyBus (VesselProcessor& p, juce::AudioChannelSet set)
+{
+    auto l = p.getBusesLayout();
+    if (l.inputBuses.size() < 2) return false;
+    l.inputBuses.getReference (1) = set;
+    return p.setBusesLayout (l);
+}
+
+struct PlayRun
+{
+    std::vector<float> l, r;
+    float peakAfter (int from) const { float m = 0.0f; for (size_t i = (size_t) from; i < l.size(); ++i) m = std::max ({ m, std::abs (l[i]), std::abs (r[i]) }); return m; }
+};
+
+// Runs `seconds` in 512-sample blocks. `fill` sets input (and key) samples; `perBlock`
+// may add MIDI to the block, given its index.
+PlayRun runPlay (VesselProcessor& p, double seconds, std::function<void (long, float&, float&, float&, float&)> fill,
+                 std::function<void (int, juce::MidiBuffer&)> perBlock = {})
+{
+    const int block = 512;
+    const int total = (int) (seconds * 48000.0);
+    const int chans = std::max (2, p.getTotalNumInputChannels());
+    juce::AudioBuffer<float> buf (std::max (chans, p.getTotalNumOutputChannels()), block);
+    PlayRun out;
+    for (int b = 0; b * block < total; ++b)
+    {
+        buf.clear();
+        const bool key = p.getBusCount (true) > 1 && p.getBus (true, 1)->isEnabled();
+        for (int s = 0; s < block; ++s)
+        {
+            float l = 0, r = 0, kl = 0, kr = 0;
+            fill ((long) b * block + s, l, r, kl, kr);
+            buf.setSample (0, s, l);
+            buf.setSample (1, s, r);
+            if (key) { buf.setSample (2, s, kl); buf.setSample (3, s, kr); }
+        }
+        juce::MidiBuffer midi;
+        if (perBlock) perBlock (b, midi);
+        p.processBlock (buf, midi);
+        for (int s = 0; s < block; ++s) { out.l.push_back (buf.getSample (0, s)); out.r.push_back (buf.getSample (1, s)); }
+    }
+    return out;
+}
+
+int checkPlay()
+{
+    int failed = 0;
+    auto report = [&] (const char* what, bool ok) { std::printf ("%-60s %s\n", what, ok ? "ok" : "FAIL"); if (! ok) ++failed; };
+    auto silence = [] (long, float& l, float& r, float&, float&) { l = r = 0.0f; };
+    auto note = [] (int at, int n, float vel = 1.0f) { return [=] (int b, juce::MidiBuffer& m) { if (b == at) m.addEvent (juce::MidiMessage::noteOn (1, n, vel), 0); }; };
+    auto prep = [] (VesselProcessor& p) { p.prepareToPlay (48000.0, 512); };
+
+    // A 1.0.3 project: none of the 1.1 parameters, no MIDI map, pads or Morph slot.
+    {
+        VesselProcessor old;
+        old.presets.load (5);
+        auto t = old.getPatchState();
+        for (int i = idx (P::midiTune); i < kNumParams; ++i) t.removeChild (t.getChildWithProperty ("id", def (i).id), nullptr);
+        juce::MemoryBlock mb;
+        juce::AudioProcessor::copyXmlToBinary (*t.createXml(), mb);
+        VesselProcessor q;
+        q.presets.load (q.presets.getEntries().size() - 1);   // a 1.1 preset with Ring From: Key
+        setParam (q, P::midiTune, 2.0f);
+        q.midiPads.note[0].store (50);
+        q.setStateInformation (mb.getData(), (int) mb.getSize());
+        bool ok = q.midiPads.note[0].load() == MidiPads::kDefaultNotes[0] && ! q.morphHasOther();
+        for (int i = idx (P::midiTune); i < kNumParams; ++i)
+            ok = ok && std::abs (q.apvts.getRawParameterValue (def (i).id)->load() - def (i).def) < 1.0e-6f;
+        report ("1.0.3 project: every 1.1 feature off", ok);
+    }
+
+    // MIDI Tune: Follow puts the fundamental on the note; before any note, the knobs.
+    {
+        VesselProcessor p;
+        p.presets.load (0);
+        setParam (p, P::midiTune, 1.0f);
+        prep (p);
+        runPlay (p, 0.1, silence);
+        const float before = p.uiFundamental.load();
+        runPlay (p, 0.2, silence, note (0, 64));   // E4
+        const float after = p.uiFundamental.load();
+        std::printf ("  Follow: knobs %.1f Hz, after E4 %.1f Hz (329.6)\n", before, after);
+        report ("MIDI Tune Follow: the vessel follows the note", std::abs (after - 329.63f) < 0.5f && std::abs (before - 329.63f) > 1.0f);
+        // It holds after note-off, and a new note retunes it.
+        runPlay (p, 0.2, silence, [] (int b, juce::MidiBuffer& m) { if (b == 0) m.addEvent (juce::MidiMessage::noteOff (1, 64), 0); });
+        const float held = p.uiFundamental.load();
+        runPlay (p, 0.2, silence, note (0, 57));   // A3
+        report ("MIDI Tune Follow: holds after release, retunes on the next note", std::abs (held - 329.63f) < 0.5f && std::abs (p.uiFundamental.load() - 220.0f) < 0.5f);
+    }
+
+    // MIDI Tune: Chord makes the held notes the modes.
+    {
+        VesselProcessor p;
+        p.presets.load (0);
+        setParam (p, P::midiTune, 2.0f);
+        setParam (p, P::bdInharm, 0.0f);
+        setParam (p, P::fill, 0.0f);
+        prep (p);
+        runPlay (p, 0.3, silence, [] (int b, juce::MidiBuffer& m)
+        {
+            if (b == 0) for (int n : { 60, 64, 67 }) m.addEvent (juce::MidiMessage::noteOn (1, n, 0.8f), 0);
+        });
+        const float f0 = p.uiModeHz[0].load(), f1 = p.uiModeHz[1].load(), f2 = p.uiModeHz[2].load(), f3 = p.uiModeHz[3].load();
+        std::printf ("  Chord C-E-G: modes %.1f %.1f %.1f %.1f Hz\n", f0, f1, f2, f3);
+        const bool ok = std::abs (f0 - 261.63f) < 1.0f && std::abs (f1 / f0 - std::exp2 (4.0f / 12.0f)) < 0.002f
+                        && std::abs (f2 / f0 - std::exp2 (7.0f / 12.0f)) < 0.002f && std::abs (f3 / f0 - 2.0f) < 0.004f;
+        report ("MIDI Tune Chord: the modes are the notes you hold", ok);
+    }
+
+    // Note Strike: a note rings a silent vessel; at 0% notes only retune.
+    {
+        float pk[2] {};
+        for (int k = 0; k < 2; ++k)
+        {
+            VesselProcessor p;
+            p.presets.load (0);
+            setParam (p, P::noteStrike, k == 0 ? 0.8f : 0.0f);
+            prep (p);
+            pk[k] = runPlay (p, 0.5, silence, note (2, 69)).peakAfter (0);
+        }
+        std::printf ("  Note Strike: peak %.3f at 80%%, %.6f at 0%%\n", pk[0], pk[1]);
+        report ("Note Strike: a note strikes the vessel, 0% does not", pk[0] > 0.03f && pk[0] < 1.0f && pk[1] == 0.0f);
+    }
+
+    // The pads: Seal held by its note, Shatter ramps in, Strike strikes.
+    {
+        VesselProcessor p;
+        p.presets.load (3);
+        prep (p);
+        runPlay (p, 0.1, silence, note (0, 36));
+        const float sealed = p.uiSeal.load();
+        runPlay (p, 0.1, silence, [] (int b, juce::MidiBuffer& m) { if (b == 0) m.addEvent (juce::MidiMessage::noteOff (1, 36), 0); });
+        const float unsealed = p.uiSeal.load();
+        runPlay (p, 0.6, silence, note (0, 37));
+        const float shattered = p.uiShatter.load();
+        const auto before = p.uiStrikes.load();
+        runPlay (p, 0.1, silence, note (0, 38));
+        report ("MIDI pads: Seal, Shatter and Strike", sealed > 0.5f && unsealed < 0.5f && shattered > 0.5f && p.uiStrikes.load() == before + 1);
+    }
+
+    // MIDI Learn: a learned CC moves its knob.
+    {
+        VesselProcessor p;
+        prep (p);
+        const int host = p.hostIndex (idx (P::bdDecay));
+        p.midiLearn.startLearning (host);
+        runPlay (p, 0.05, silence, [] (int b, juce::MidiBuffer& m) { if (b == 0) m.addEvent (juce::MidiMessage::controllerEvent (1, 21, 127), 0); });
+        p.midiLearn.applyPending();
+        const bool learned = p.midiLearn.ccForParam (host) == 21 && std::abs (p.apvts.getRawParameterValue ("bd_decay")->load() - 20.0f) < 0.01f;
+        // The map and the pads' notes come back with the project.
+        p.midiPads.note[2].store (49);
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        VesselProcessor q;
+        q.setStateInformation (mb.getData(), (int) mb.getSize());
+        report ("MIDI Learn, and the map and pad notes restored by a project", learned && q.midiLearn.ccForParam (host) == 21 && q.midiPads.note[2].load() == 49);
+    }
+
+    // The Key input: rings the vessel with Ring From Key; never heard with Ring From Input.
+    {
+        auto keyTone = [] (long n, float& l, float& r, float& kl, float& kr) { l = r = 0.0f; kl = kr = 0.3f * (float) std::sin (6.2831853 * 220.0 * (double) n / 48000.0); };
+        float pk[2] {};
+        bool layout = true;
+        for (int k = 0; k < 2; ++k)
+        {
+            VesselProcessor p;
+            layout = setKeyBus (p, juce::AudioChannelSet::stereo()) && layout;
+            p.presets.load (0);
+            setParam (p, P::ringFrom, k == 0 ? 1.0f : 0.0f);
+            prep (p);
+            pk[k] = runPlay (p, 1.0, keyTone).peakAfter (24000);
+        }
+        std::printf ("  Key: track silent, key 220 Hz: peak %.4f with Ring From Key, %.6f with Input\n", pk[0], pk[1]);
+        report ("Key input: rings the vessel from the Key, silent with Input", layout && pk[0] > 0.005f && pk[1] == 0.0f);
+
+        // Music on the track, Ring From Input: the key changes nothing, bit for bit.
+        std::vector<float> a, b;
+        for (int k = 0; k < 2; ++k)
+        {
+            VesselProcessor p;
+            setKeyBus (p, juce::AudioChannelSet::stereo());
+            p.presets.load (20);
+            prep (p);
+            const auto res = runPlay (p, 1.0, [k] (long n, float& l, float& r, float& kl, float& kr)
+            {
+                const double t = (double) n / 48000.0;
+                l = r = 0.2f * (float) std::sin (6.2831853 * 196.0 * t);
+                kl = kr = k == 0 ? 0.0f : 0.5f * (float) std::sin (6.2831853 * 61.0 * t);
+            });
+            (k == 0 ? a : b) = res.l;
+        }
+        report ("Key input: with Ring From Input the key is never heard", a == b);
+
+        // No sidechain connected: Ring From Key falls back to the track (it still rings).
+        VesselProcessor p;
+        p.presets.load (0);
+        setParam (p, P::ringFrom, 1.0f);
+        prep (p);
+        const float fb = runPlay (p, 1.0, [] (long n, float& l, float& r, float&, float&) { l = r = 0.3f * (float) std::sin (6.2831853 * 330.0 * (double) n / 48000.0); }).peakAfter (24000);
+        report ("Key input: with no sidechain, Ring From Key rings from the track", fb > 0.01f && ! p.uiKeyConnected.load());
+    }
+
+    // A/B Morph: 0% is A exactly, 100% is B exactly.
+    {
+        auto renderWith = [&] (int preset, float morph, bool useAB) -> std::vector<float>
+        {
+            VesselProcessor p;
+            if (useAB)
+            {
+                p.presets.load (10);
+                p.presets.copyActiveToOther();
+                p.presets.selectSlot (1);
+                p.presets.load (preset);   // B is now another sound
+                p.presets.selectSlot (0);  // back on A (Morph moved to 0%)
+                setParam (p, P::abMorph, morph);
+            }
+            else
+                p.presets.load (preset);
+            prep (p);
+            return runPlay (p, 1.0, [] (long n, float& l, float& r, float&, float&) { l = r = 0.2f * (float) std::sin (6.2831853 * 196.0 * (double) n / 48000.0); }).l;
+        };
+        const auto a = renderWith (10, 0.0f, false), b = renderWith (30, 0.0f, false);
+        const auto m0 = renderWith (30, 0.0f, true), m1 = renderWith (30, 1.0f, true), mh = renderWith (30, 0.5f, true);
+        report ("A/B Morph: exactly A at 0% and B's knobs at 100%", m0 == a && mh != a && mh != m1);
+        (void) b;
+    }
+
+    std::printf ("%d play check(s) failed\n", failed);
+    return failed == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// host <Vessel.vst3>: the built VST3 in a real host (1.1). MIDI reaches it (a learned
+// CC moves its knob, a note strikes the vessel), and the Key input exists, can be
+// enabled, and rings the vessel (Kick Rings Bell, kicks on the sidechain).
+int checkHosted (const juce::File& bundle)
+{
+    juce::VST3PluginFormat format;
+    juce::OwnedArray<juce::PluginDescription> found;
+    format.findAllTypesForFile (found, bundle.getFullPathName());
+    if (found.isEmpty()) { std::printf ("FAILED: no VST3 plug-in found in %s\n", bundle.getFullPathName().toRawUTF8()); return 1; }
+    juce::String error;
+    auto instance = format.createInstanceFromDescription (*found[0], 48000.0, 512, error);
+    if (instance == nullptr) { std::printf ("FAILED: the host could not load %s (%s)\n", found[0]->name.toRawUTF8(), error.toRawUTF8()); return 1; }
+    const bool midiIn = instance->acceptsMidi();
+    std::printf ("%s %s (VST3 %s): MIDI input %s, audio in %d / out %d\n", midiIn ? "ok" : "FAILED",
+                 found[0]->name.toRawUTF8(), found[0]->version.toRawUTF8(), midiIn ? "yes" : "NO",
+                 instance->getTotalNumInputChannels(), instance->getTotalNumOutputChannels());
+    if (! midiIn) return 1;
+
+    // A session with CC 74 learned onto a knob, loaded into the hosted VST3 (inside the
+    // host's "IComponent" entry): a CC sent through the host's MIDI buffer must move it.
+    VesselProcessor local;
+    const int param = local.hostIndex (0);
+    local.midiLearn.startLearning (param);
+    local.midiLearn.handleCc (74, 0);
+    juce::MemoryBlock session, hostState;
+    local.getStateInformation (session);
+    instance->getStateInformation (hostState);
+    auto xml = juce::AudioProcessor::getXmlFromBinary (hostState.getData(), (int) hostState.getSize());
+    auto* component = xml != nullptr ? xml->getChildByName ("IComponent") : nullptr;
+    if (component == nullptr) { std::printf ("FAILED: unexpected host state format\n"); return 1; }
+    auto withSessionOf = [&] (const juce::MemoryBlock& s)
+    {
+        component->deleteAllTextElements();
+        component->addTextElement (s.toBase64Encoding());
+        juce::MemoryBlock out;
+        juce::AudioProcessor::copyXmlToBinary (*xml, out);
+        return out;
+    };
+    auto withSession = withSessionOf (session);
+    instance->setStateInformation (withSession.getData(), (int) withSession.getSize());
+    instance->prepareToPlay (48000.0, 512);
+    auto* hostParam = instance->getParameters()[param];
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+    const float before = hostParam->getValue();
+    juce::AudioBuffer<float> audio (juce::jmax (instance->getTotalNumInputChannels(), instance->getTotalNumOutputChannels()), 512);
+    for (int cc : { 127, 0 })
+    {
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 74, cc), 0);
+        audio.clear();
+        instance->processBlock (audio, midi);
+        float now = hostParam->getValue();
+        for (int wait = 0; wait < 20 && std::abs (now - (cc == 127 ? 1.0f : 0.0f)) >= 0.02f; ++wait)
+        {
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (100);   // the plug-in applies CCs on its timer
+            now = hostParam->getValue();
+        }
+        const bool moved = std::abs (now - (cc == 127 ? 1.0f : 0.0f)) < 0.02f;
+        std::printf ("%s CC 74 = %3d through the host: \"%s\" %.3f -> %.3f\n", moved ? "ok" : "FAILED", cc,
+                     hostParam->getName (64).toRawUTF8(), before, now);
+        if (! moved) return 1;
+    }
+    instance->releaseResources();
+
+    // A MIDI note through the host strikes a silent vessel.
+    {
+        VesselProcessor fresh;
+        juce::MemoryBlock s;
+        fresh.getStateInformation (s);
+        auto plug = format.createInstanceFromDescription (*found[0], 48000.0, 512, error);
+        const auto st = withSessionOf (s);
+        plug->setStateInformation (st.getData(), (int) st.getSize());
+        plug->prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buf (juce::jmax (plug->getTotalNumInputChannels(), plug->getTotalNumOutputChannels()), 512);
+        float pk = 0.0f;
+        for (int blk = 0; blk < 40; ++blk)
+        {
+            buf.clear();
+            juce::MidiBuffer midi;
+            if (blk == 4) midi.addEvent (juce::MidiMessage::noteOn (1, 69, 1.0f), 0);
+            plug->processBlock (buf, midi);
+            pk = std::max (pk, buf.getMagnitude (0, 0, 512));
+        }
+        plug->releaseResources();
+        const bool ok = pk > 0.03f;
+        std::printf ("%s MIDI note through the host strikes the vessel: peak %.3f\n", ok ? "ok" : "FAILED", pk);
+        if (! ok) return 1;
+    }
+
+    // The Key input, through the host: with Kick Rings Bell loaded, kicks on the sidechain
+    // must change what a steady tone sounds like.
+    for (int i = 0; i < local.presets.getEntries().size(); ++i)
+        if (local.presets.getEntries()[i].name == "Kick Rings Bell") local.presets.load (i);
+    session.reset();
+    local.getStateInformation (session);
+    withSession = withSessionOf (session);
+    std::vector<float> out[2];
+    for (int kicks = 0; kicks < 2; ++kicks)
+    {
+        auto plug = format.createInstanceFromDescription (*found[0], 48000.0, 512, error);
+        auto layout = plug->getBusesLayout();
+        if (layout.inputBuses.size() < 2) { std::printf ("FAILED: the VST3 has no Key (sidechain) input\n"); return 1; }
+        layout.inputBuses.getReference (1) = juce::AudioChannelSet::stereo();
+        if (! plug->setBusesLayout (layout)) { std::printf ("FAILED: the host could not enable the Key input\n"); return 1; }
+        plug->setStateInformation (withSession.getData(), (int) withSession.getSize());
+        plug->prepareToPlay (48000.0, 512);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
+        juce::AudioBuffer<float> buf (4, 512);
+        long n = 0;
+        for (int blk = 0; blk < 200; ++blk)
+        {
+            for (int s = 0; s < 512; ++s, ++n)
+            {
+                const double t = (double) n / 48000.0;
+                const float x = 0.2f * (float) std::sin (6.2831853 * 196.0 * t);
+                const double kt = std::fmod (t, 0.5);
+                const float k = kicks != 0 ? (float) (0.8 * std::exp (-kt / 0.05) * std::sin (6.2832 * 55.0 * kt)) : 0.0f;
+                buf.setSample (0, s, x); buf.setSample (1, s, x); buf.setSample (2, s, k); buf.setSample (3, s, k);
+            }
+            juce::MidiBuffer none;
+            plug->processBlock (buf, none);
+            out[kicks].insert (out[kicks].end(), buf.getReadPointer (0), buf.getReadPointer (0) + 512);
+        }
+        plug->releaseResources();
+    }
+    double diff = 0.0;
+    for (size_t i = 24000; i < out[0].size(); ++i) diff = std::max (diff, (double) std::abs (out[1][i] - out[0][i]));
+    const bool keyWorks = diff > 0.03;
+    std::printf ("%s Key input through the host: kicks ring the vessel, moving the sound by %.3f\n", keyWorks ? "ok" : "FAILED", diff);
+    return keyWorks ? 0 : 1;
+}
+
+// render <dir>: every factory preset, stereo, as raw floats: a chord with noise for 3 s
+// then a 2 s tail, played with a running transport. Used to prove old presets are unchanged.
+int renderAll (const juce::String& dir)
+{
+    VesselProcessor probe;
+    const int count = (int) vessel::factoryPresets().size();
+    for (int i = 0; i < count; ++i)
+    {
+        VesselProcessor proc;
+        TestPlayHead head;
+        head.playing = true;
+        proc.setPlayHead (&head);
+        proc.presets.load (i);
+        proc.prepareToPlay (48000.0, 512);
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> buf (2, 512);
+        juce::Random rng (1);
+        std::vector<float> out;
+        const int total = 48000 * 5;
+        for (int pos = 0; pos < total; pos += 512)
+        {
+            for (int s = 0; s < 512; ++s)
+            {
+                const int n = pos + s;
+                float x = 0.0f;
+                if (n < 48000 * 3)
+                {
+                    const float t = (float) n / 48000.0f;
+                    const float env = std::exp (-6.0f * std::fmod (t, 0.5f));
+                    x = env * 0.14f * (std::sin (6.2832f * 110.0f * t) + std::sin (6.2832f * 329.6f * t))
+                        + 0.01f * (rng.nextFloat() * 2.0f - 1.0f);
+                }
+                buf.setSample (0, s, x);
+                buf.setSample (1, s, 0.8f * x);
+            }
+            proc.processBlock (buf, midi);
+            for (int s = 0; s < 512; ++s) { out.push_back (buf.getSample (0, s)); out.push_back (buf.getSample (1, s)); }
+            head.ppq += 512 * 2.0 / 48000.0;
+        }
+        const auto file = dir + "/" + juce::String (i).paddedLeft ('0', 3) + ".f32";
+        if (auto* f = std::fopen (file.toRawUTF8(), "wb")) { std::fwrite (out.data(), sizeof (float), out.size(), f); std::fclose (f); }
+    }
+    std::printf ("rendered %d presets\n", count);
+    return 0;
+}
+
 } // namespace
 
 int main (int argc, char** argv)
@@ -1072,6 +1486,9 @@ int main (int argc, char** argv)
         return snapshot (argv[2], argc > 3 ? juce::String (argv[3]).getIntValue() : 1200,
                          argc > 4 ? juce::String (argv[4]) : juce::String ("easy"),
                          argc > 5 ? juce::String (argv[5]).getIntValue() : -1);
+    if (mode == "render" && argc > 2) return renderAll (argv[2]);
+    if (mode == "play")    return checkPlay();
+    if (mode == "host" && argc > 2) return checkHosted (juce::File::getCurrentWorkingDirectory().getChildFile (argv[2]));
     if (mode == "presets") return checkPresets();
     if (mode == "state")   return checkState();
     if (mode == "static")  return checkStatic();
@@ -1092,6 +1509,6 @@ int main (int argc, char** argv)
     if (mode == "static-bisect" && argc > 3)
         return staticBisect (juce::String (argv[2]).getIntValue(), juce::String (argv[3]).getIntValue());
 
-    std::printf ("usage: vessel_check snapshot <out.png> [width] [easy|vessel|fx|mod|global] [preset] | presets | state | static | static-pair <a> <b>\n");
+    std::printf ("usage: vessel_check snapshot <out.png> [width] [easy|vessel|play|fx|mod|global] [preset] | presets | state | play | host <vst3> | static | static-pair <a> <b>\n");
     return 2;
 }

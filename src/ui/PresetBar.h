@@ -1,8 +1,8 @@
 #pragma once
 // Top-bar preset browser:
-//   [<] [ Category / Preset Name  v ] [>] [SAVE] [A][B]  [dice]
-// Click the name for a categorised menu. The dice is "Pour Me": a random but
-// musical vessel.
+//   [<] [ Category / Preset Name  v ] [>] [SAVE] [A]-morph-[B]  [dice]
+// Click the name for the browser (search, favorites); right-click it for a quick
+// menu with Copy A to B. The dice is "Pour Me": a random but musical vessel.
 
 #include "VesselLookAndFeel.h"
 #include "../PluginProcessor.h"
@@ -10,9 +10,53 @@
 namespace vessel
 {
 
+// A/B Morph (1.1): a thin track from A (left) to B (right) with a glowing thumb and a
+// small MORPH legend. Dimmed while there is no B to morph toward (it still follows
+// automation, so it is never disabled).
+class MorphSlider : public juce::Slider
+{
+public:
+    MorphSlider() : juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::NoTextBox)
+    {
+        setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+        setPopupDisplayEnabled (true, true, nullptr);
+        setDoubleClickReturnValue (true, 0.0);
+    }
+
+    void setLive (bool hasB) { if (live != hasB) { live = hasB; repaint(); } }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        const auto accent = live ? theme::aqua : theme::textFaint;
+        theme::legend (g, "MORPH", r.removeFromTop (r.getHeight() * 0.42f), live ? theme::textDim : theme::textFaint, 8.5f,
+                       juce::Justification::centredBottom, true, 0.18f);
+        const float pad = 6.0f;
+        const auto track = juce::Rectangle<float> (r.getX() + pad, r.getCentreY() - 1.5f, r.getWidth() - 2.0f * pad, 3.0f);
+        g.setColour (theme::edge);
+        g.fillRoundedRectangle (track, 1.5f);
+        const float t = (float) valueToProportionOfLength (getValue());
+        const float tx = track.getX() + t * track.getWidth();
+        g.setColour (accent.withAlpha (0.55f));
+        g.fillRoundedRectangle (track.withRight (tx), 1.5f);
+        if (live)
+        {
+            g.setColour (accent.withAlpha (0.25f));   // glow
+            g.fillEllipse (juce::Rectangle<float> (14.0f, 14.0f).withCentre ({ tx, track.getCentreY() }));
+        }
+        g.setColour (live ? theme::text : theme::textDim);
+        g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre ({ tx, track.getCentreY() }));
+    }
+
+private:
+    bool live = false;
+};
+
 class PresetBar : public juce::Component, private juce::ChangeListener
 {
 public:
+    std::function<void()> onOpenBrowser;
+
     explicit PresetBar (VesselProcessor& p) : proc (p), presets (p.presets)
     {
         for (auto* b : { &prev, &next, &save, &slotA, &slotB })
@@ -22,11 +66,17 @@ public:
         }
         addAndMakeVisible (nameButton);
         addAndMakeVisible (dice);
+        morph.setTooltip ("A/B Morph: glide every knob between A (left) and B (right). Automate it for transitions. "
+                          "Click B first and change something, to give it somewhere to go");
+        morphAttachment = std::make_unique<juce::SliderParameterAttachment> (*p.apvts.getParameter (def (P::abMorph).id), morph);
+        addAndMakeVisible (morph);
 
         prev.onClick = [this] { presets.previous(); };
         next.onClick = [this] { presets.next(); };
         save.onClick = [this] { showSaveDialog(); };
-        nameButton.onClick = [this] { showMenu(); };
+        nameButton.onClick = [this] { if (onOpenBrowser) onOpenBrowser(); };
+        nameButton.onRightClick = [this] { showMenu(); };
+        nameButton.setTooltip ("Preset browser: search, categories and favorites. Right-click for a quick menu and Copy A to B");
         slotA.onClick = [this] { presets.selectSlot (0); };
         slotB.onClick = [this] { presets.selectSlot (1); };
         dice.onClick = [this] { presets.randomize ((std::uint32_t) juce::Random::getSystemRandom().nextInt (1 << 30)); };
@@ -48,9 +98,9 @@ public:
     {
         auto r = getLocalBounds();
         dice.setBounds (r.removeFromRight (42));
-        r.removeFromRight (10);
-        slotB.setBounds (r.removeFromRight (32));
-        r.removeFromRight (4);
+        r.removeFromRight (6);
+        slotB.setBounds (r.removeFromRight (30));
+        morph.setBounds (r.removeFromRight (66).reduced (1, 3));
         slotA.setBounds (r.removeFromRight (32));
         r.removeFromRight (10);
         save.setBounds (r.removeFromRight (56));
@@ -66,6 +116,13 @@ private:
     public:
         NameDisplay() : juce::Button ("preset") { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
         juce::String category, name;
+        std::function<void()> onRightClick;
+
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            if (e.mods.isPopupMenu()) { if (onRightClick) onRightClick(); return; }
+            juce::Button::mouseDown (e);
+        }
 
         void paintButton (juce::Graphics& g, bool highlighted, bool) override
         {
@@ -122,6 +179,7 @@ private:
                                   ? entries[i].category : juce::String ("Random / Edited");
         slotA.setToggleState (! presets.isBActive(), juce::dontSendNotification);
         slotB.setToggleState (presets.isBActive(), juce::dontSendNotification);
+        morph.setLive (proc.morphHasOther());   // nothing to morph to until B exists
         nameButton.repaint();
     }
 
@@ -158,6 +216,7 @@ private:
                             });
     }
 
+public:
     void showSaveDialog()
     {
         auto* w = new juce::AlertWindow ("Save Preset", "Name your preset:", juce::MessageBoxIconType::NoIcon, this);
@@ -172,11 +231,14 @@ private:
         }), true);
     }
 
+private:
     VesselProcessor& proc;
     PresetManager& presets;
     juce::TextButton prev { "<" }, next { ">" }, save { "SAVE" }, slotA { "A" }, slotB { "B" };
     NameDisplay nameButton;
     DiceButton dice;
+    MorphSlider morph;
+    std::unique_ptr<juce::SliderParameterAttachment> morphAttachment;
 };
 
 } // namespace vessel

@@ -1,6 +1,7 @@
 #pragma once
-// The Pro view's four pages:
+// The Pro view's five pages:
 //   VESSEL - Pour and the Body (material, tuning, decay, warp, modes...)
+//   PLAY   - (1.1) MIDI Tune and Note Strike, the Key input, the MIDI pads and MIDI Learn
 //   FX     - Fracture, Liquid, Echo and Space
 //   MOD    - LFO 1, LFO 2, Envelope, Drift and the 16-slot matrix
 //   GLOBAL - levels, output, performance settings, tempo, seed, about
@@ -173,6 +174,239 @@ private:
     ControlStore store;
     Panel pour, body;
     juce::Component *root = nullptr, *octave = nullptr, *chord = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// PLAY page (1.1) helpers.
+
+// A horizontal level bar (the Key input, a strike).
+class LevelBar : public juce::Component
+{
+public:
+    LevelBar (std::function<float()> fn, juce::Colour c) : get (std::move (fn)), colour (c) {}
+    void tick() { const float v = get(); if (std::abs (v - value) > 0.003f) { value = v; repaint(); } }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().withSizeKeepingCentre ((float) getWidth(), 8.0f);
+        g.setColour (theme::well);
+        g.fillRoundedRectangle (r, 4.0f);
+        // Level in dB over a 48 dB window, so quiet sidechains still show.
+        const float db = juce::Decibels::gainToDecibels (value, -60.0f);
+        const float t = juce::jlimit (0.0f, 1.0f, (db + 48.0f) / 48.0f);
+        g.setColour (colour);
+        g.fillRoundedRectangle (r.withWidth (juce::jmax (2.0f, r.getWidth() * t)), 4.0f);
+    }
+
+private:
+    std::function<float()> get;
+    juce::Colour colour;
+    float value = 0.0f;
+};
+
+// One MIDI pad's note: [led] Seal ........ [C1]
+class PadNoteRow : public juce::Component
+{
+public:
+    PadNoteRow (VesselProcessor& p, int padIndex, juce::String padName, juce::Colour c)
+        : proc (p), pad (padIndex), name (std::move (padName)), colour (c)
+    {
+        addAndMakeVisible (button);
+        button.setMouseCursor (juce::MouseCursor::PointingHandCursor);
+        button.setTooltip ("The MIDI note that plays " + name + " (C3 = note 60; FL Studio calls that C5). Other notes play MIDI Tune");
+        button.onClick = [this]
+        {
+            juce::PopupMenu m;
+            const int cur = proc.midiPads.note[(size_t) pad].load();
+            for (int oct = 0; oct < 11; ++oct)
+            {
+                juce::PopupMenu sub;
+                for (int k = 0; k < 12 && oct * 12 + k < 128; ++k) sub.addItem (1 + oct * 12 + k, label (oct * 12 + k) + "   (note " + juce::String (oct * 12 + k) + ")", true, cur == oct * 12 + k);
+                m.addSubMenu ("Octave " + juce::String (oct - 2), sub, true, nullptr, cur / 12 == oct);
+            }
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (button), [this] (int r)
+            {
+                if (r > 0) proc.midiPads.note[(size_t) pad].store (r - 1);
+            });
+        };
+    }
+    static juce::String label (int note) { return juce::MidiMessage::getMidiNoteName (note, true, true, 3); }   // C3 = note 60
+    void tick()
+    {
+        const int n = proc.midiPads.note[(size_t) pad].load();
+        const bool a = proc.midiPads.uiActive (pad);
+        if (n != shown) { shown = n; button.setButtonText (label (n)); }
+        if (a != lit) { lit = a; repaint(); }
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        const auto led = r.removeFromLeft (16.0f).withSizeKeepingCentre (9.0f, 9.0f);
+        if (lit) theme::glow (g, led.getCentre(), 14.0f, colour, 0.6f);
+        g.setColour (lit ? colour : theme::edge);
+        g.fillEllipse (led);
+        theme::legend (g, name, r.withTrimmedLeft (6.0f), theme::textDim, 11.0f, juce::Justification::centredLeft);
+    }
+    void resized() override { button.setBounds (getLocalBounds().removeFromRight (juce::jmin (58, getWidth() / 2)).withSizeKeepingCentre (juce::jmin (58, getWidth() / 2), 26)); }
+
+private:
+    VesselProcessor& proc;
+    int pad, shown = -1;
+    juce::String name;
+    juce::Colour colour;
+    bool lit = false;
+    juce::TextButton button;
+};
+
+// What MIDI Tune is doing: the note (or chord) the vessel is tuned to, in large type.
+class TuneReadout : public juce::Component
+{
+public:
+    explicit TuneReadout (VesselProcessor& p) : proc (p) {}
+    void tick()
+    {
+        const int mode = juce::roundToInt (proc.apvts.getRawParameterValue (def (P::midiTune).id)->load());
+        const int note = proc.uiTunedNote.load(), count = proc.midiNotes.uiChordCount.load();
+        const float flash = proc.uiStrike.load();
+        if (mode != shownMode || note != shownNote || count != shownCount || std::abs (flash - shownFlash) > 0.02f)
+        {
+            shownMode = mode; shownNote = note; shownCount = count; shownFlash = flash;
+            repaint();
+        }
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        g.setColour (theme::screen);
+        g.fillRoundedRectangle (r, 6.0f);
+        g.setColour (theme::edge.interpolatedWith (theme::stage (1), shownFlash));
+        g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f + shownFlash);
+        r = r.reduced (14.0f, 6.0f);
+        juce::String big, small;
+        if (shownMode == 0)      { big = "Knobs"; small = "MIDI Tune is off: notes only strike the vessel."; }
+        else if (shownNote < 0)  { big = "--";    small = shownMode == 1 ? "Play a note: the vessel follows it." : "Play a chord: its notes become the modes."; }
+        else
+        {
+            big = juce::MidiMessage::getMidiNoteName (shownNote, true, true, 3);
+            small = shownMode == 1 ? "Tuned to the last note you played. It holds when you let go."
+                                   : juce::String (shownCount) + (shownCount == 1 ? " note" : " notes") + " from " + big + ", stacked up the octaves. Play a new chord any time.";
+            if (shownMode == 2) big += shownCount > 1 ? " chord" : "";
+        }
+        theme::legend (g, big, r.removeFromLeft (r.getWidth() * 0.34f), shownNote >= 0 && shownMode > 0 ? theme::stage (1) : theme::textDim,
+                       juce::jmin (21.0f, r.getHeight() * 0.5f), juce::Justification::centredLeft, true, 0.04f);
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (12.5f));
+        g.drawFittedText (small, r.toNearestInt(), juce::Justification::centredLeft, 2, 1.0f);
+    }
+
+private:
+    VesselProcessor& proc;
+    int shownMode = -1, shownNote = -2, shownCount = -1;
+    float shownFlash = 0.0f;
+};
+
+// ---------------------------------------------------------------------------
+class PlayPage : public juce::Component
+{
+public:
+    explicit PlayPage (VesselProcessor& p)
+        : proc (p), store (p), tuneP ("MIDI Tune", theme::stage (1)), keyP ("Key Input", theme::stage (4)),
+          midiP ("MIDI Pads & Learn", theme::shatter), readout (p),
+          strikePad (p, P::strikePad, "Strike", "strikeLatch", theme::stage (1), [&p] { return p.uiStrike.load(); }, "Click to strike", def (P::strikePad).help),
+          keyMeter ([&p] { return p.uiKeyLevel.load(); }, theme::stage (4)),
+          rowSeal (p, MidiPads::seal, "Seal", theme::ice), rowShatter (p, MidiPads::shatter, "Shatter", theme::shatter),
+          rowStrike (p, MidiPads::strike, "Strike", theme::stage (1))
+    {
+        const auto b = theme::stage (1), k = theme::stage (4);
+        strikePad.setMomentaryOnly (true);
+        tuneP.addRow ({ store.segment (P::midiTune, Choices::midiTuneModes, b), store.knob (P::noteStrike, b, "Note Strike"),
+                        store.knob (P::bdGlide, b) }, 1.0f);
+        tuneP.addRow ({ &readout, &strikePad }, 0.5f);
+
+        keyP.addRow ({ store.segment (P::ringFrom, Choices::ringSources, k), store.knob (P::keyGain, k) }, 1.0f);
+        keyP.addRow ({ &keyMeter }, 0.2f);
+        keyP.addRow ({ &keyStatus }, 0.5f);
+        keyStatus.setFont (theme::font (13.0f));
+        keyStatus.setColour (juce::Label::textColourId, theme::textDim);
+        keyStatus.setJustificationType (juce::Justification::centredLeft);
+        keyStatus.setMinimumHorizontalScale (1.0f);
+
+        for (auto* x : { &enable, &mode, &channel, &forget }) x->setMouseCursor (juce::MouseCursor::PointingHandCursor);
+        enable.setTooltip ("Let MIDI notes play Seal, Shatter and Strike");
+        mode.setTooltip ("Hold: on while the note is held. Toggle: each note switches Seal or Shatter on or off. Strike fires once per note");
+        channel.setTooltip ("Which MIDI channel Vessel listens to (the pads and MIDI Tune)");
+        forget.setTooltip ("Forget every controller learned with MIDI Learn");
+        enable.onClick = [this] { proc.midiPads.enabled.store (! proc.midiPads.enabled.load()); };
+        mode.onClick = [this] { proc.midiPads.toggle.store (! proc.midiPads.toggle.load()); };
+        channel.onClick = [this]
+        {
+            juce::PopupMenu m;
+            for (int c = 0; c <= 16; ++c) m.addItem (c + 1, c == 0 ? juce::String ("Any channel") : "Channel " + juce::String (c), true, proc.midiPads.channel.load() == c);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (channel), [this] (int r) { if (r > 0) proc.midiPads.channel.store (r - 1); });
+        };
+        forget.onClick = [this] { proc.midiLearn.clearAll(); };
+        midiP.addRow ({ &rowSeal, &rowShatter, &rowStrike }, 0.8f);
+        midiP.addRow ({ &enable, &mode, &channel, &forget }, 0.45f);
+        midiP.addRow ({ &midiStatus }, 0.55f);
+        midiStatus.setFont (theme::font (13.0f));
+        midiStatus.setColour (juce::Label::textColourId, theme::textDim);
+        midiStatus.setMinimumHorizontalScale (1.0f);
+
+        for (auto* x : { &tuneP, &keyP, &midiP }) addAndMakeVisible (x);
+    }
+
+    void tick()
+    {
+        store.tick();
+        readout.tick();
+        strikePad.tick();
+        keyMeter.tick();
+        for (auto* r : { &rowSeal, &rowShatter, &rowStrike }) r->tick();
+        const bool conn = proc.uiKeyConnected.load();
+        const int ring = juce::roundToInt (proc.apvts.getRawParameterValue (def (P::ringFrom).id)->load());
+        setText (keyStatus, ! conn ? juce::String ("No sidechain connected: the vessel rings from this track.")
+                                   : ring == 0 ? juce::String ("Sidechain connected. Set Ring From to Key or Both to ring the vessel with it.")
+                                   : (proc.uiKeyLevel.load() > 1.0e-4f ? juce::String ("The sidechain is ringing the vessel.") : juce::String ("Sidechain connected, silent right now.")));
+        const bool on = proc.midiPads.enabled.load();
+        setButton (enable, on ? "PADS ON" : "PADS OFF", on);
+        setButton (mode, proc.midiPads.toggle.load() ? "TOGGLE" : "HOLD", false);
+        const int ch = proc.midiPads.channel.load();
+        setButton (channel, ch == 0 ? juce::String ("ANY CH") : "CH " + juce::String (ch), false);
+        int learned = 0;
+        for (int c = 0; c < lowkei::MidiLearn::kNumCc; ++c) learned += proc.midiLearn.paramForCc (c) >= 0 ? 1 : 0;
+        setButton (forget, "FORGET CCS", false);
+        forget.setEnabled (learned > 0);
+        setText (midiStatus, learned == 0 ? juce::String ("Right-click any knob or pad for MIDI Learn, then move a hardware control.")
+                                          : juce::String (learned) + (learned == 1 ? " control learned." : " controls learned.") + " Saved with your project.");
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto top = r.removeFromTop (r.getHeight() * 56 / 100);
+        tuneP.setBounds (top.removeFromLeft (top.getWidth() * 60 / 100));
+        top.removeFromLeft (10);
+        keyP.setBounds (top);
+        r.removeFromTop (10);
+        midiP.setBounds (r);
+    }
+
+private:
+    static void setText (juce::Label& l, const juce::String& t) { if (l.getText() != t) l.setText (t, juce::dontSendNotification); }
+    static void setButton (juce::TextButton& b, const juce::String& t, bool on)
+    {
+        if (b.getButtonText() != t) b.setButtonText (t);
+        b.setToggleState (on, juce::dontSendNotification);
+    }
+
+    VesselProcessor& proc;
+    ControlStore store;
+    Panel tuneP, keyP, midiP;
+    TuneReadout readout;
+    PerformButton strikePad;
+    LevelBar keyMeter;
+    juce::Label keyStatus, midiStatus;
+    PadNoteRow rowSeal, rowShatter, rowStrike;
+    juce::TextButton enable, mode, channel, forget;
 };
 
 // ---------------------------------------------------------------------------

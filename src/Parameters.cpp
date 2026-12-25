@@ -34,6 +34,8 @@ namespace Choices
     }();
     const juce::StringArray spaceModes  { "Hall", "Plate", "Reverse", "Gated" };
     const juce::StringArray lfoShapes   { "Sine", "Triangle", "Saw Up", "Saw Down", "Square", "S&H", "Smooth Rnd" };
+    const juce::StringArray midiTuneModes { "Off", "Follow", "Chord" };   // 1.1
+    const juce::StringArray ringSources   { "Input", "Key", "Both" };     // 1.1
 }
 
 namespace
@@ -170,6 +172,19 @@ const std::vector<ParamDef>& table()
         // 1.0.3 -------------------------------------------------------------------------------------
         B (P::clearStop, "clear_stop", "Clear on Stop", "Clear on Stop", false,
            "When your DAW stops, fade the tails out instead of letting them ring"),
+        // 1.1
+        C (P::midiTune, "midi_tune", "MIDI Tune", "MIDI Tune", midiTuneModes, 0,
+           "Off: MIDI notes only strike. Follow: the last note you play sets the vessel's pitch. Chord: the notes you hold become its modes"),
+        F (P::noteStrike, "note_strike", "Note Strike", "Strike", 0, 1, 0.6f, 0, U::pct, false,
+           "How hard each MIDI note (and the STRIKE pad) strikes the vessel, with velocity. 0% = notes only retune it"),
+        B (P::strikePad, "strike_pad", "Strike Pad", "STRIKE", false,
+           "Strike the vessel at its current tuning. Click it, automate it, or play it from MIDI (D1)"),
+        C (P::ringFrom, "ring_from", "Ring From", "Ring from", ringSources, 0,
+           "What rings the vessel: this track's Input, the Key (sidechain) input, or Both. You always hear this track through it"),
+        F (P::keyGain, "key_gain", "Key Gain", "Key Gain", -24, 24, 0, 0, U::db, false,
+           "Level of the Key (sidechain) input as it rings the vessel and drives the Envelope"),
+        F (P::abMorph, "ab_morph", "A/B Morph", "Morph", 0, 1, 0, 0, U::pct, false,
+           "Glide every knob between A and B. Switches and lists stay with the slot you picked"),
     };
     return t;
 }
@@ -260,7 +275,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     {
         const auto& d = def (i);
         const float dflt = hostDefault (i);
-        const ParameterID pid { d.id, i >= idx (P::clearStop) ? 2 : 1 };   // 2: added in 1.0.3
+        const ParameterID pid { d.id, i >= idx (P::midiTune) ? 3 : i >= idx (P::clearStop) ? 2 : 1 };   // 2: added in 1.0.3, 3: in 1.1
         switch (d.kind)
         {
             case Kind::flt:
@@ -306,7 +321,7 @@ const StageInfo kStages[kNumStages] = {
 const juce::StringArray& sourceNames()
 {
     static const juce::StringArray s { "None", "LFO 1", "LFO 2", "Envelope", "Drift",
-                                       "Macro 1", "Macro 2", "Macro 3", "Macro 4" };
+                                       "Macro 1", "Macro 2", "Macro 3", "Macro 4", "Key Input" };
     return s;
 }
 

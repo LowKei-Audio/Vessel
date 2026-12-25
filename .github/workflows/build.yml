@@ -1,7 +1,9 @@
 # Builds Vessel for Windows, verifies it, and publishes the plugin as a
 # downloadable artifact. A run only goes green if every check passes:
 #   1. DSP unit tests (engines, chain, stability, clicks, CPU)
-#   2. Patch/state checks (save/restore, Shatter, Seal, undo, randomizer)
+#   2. Patch/state checks (save/restore, Shatter, Seal, undo, randomizer), the
+#      1.1 features (MIDI Tune, Note Strike, pads, MIDI Learn, Key input, Morph) and
+#      the built VST3 in a real host (MIDI and the sidechain get through)
 #   3. Every factory preset rendered as saved, with Shatter and with macros maxed
 #   4. pluginval at strictness 10 (host-compatibility torture test)
 #   5. Steinberg's official VST3 validator
@@ -85,6 +87,16 @@ jobs:
           ./build/vessel_check_artefacts/Release/vessel_check.exe state | tee state.log
           echo "::notice title=State checks::$(tail -1 state.log)"
 
+      - name: Play checks (MIDI Tune, Note Strike, pads, MIDI Learn, Key input, Morph)
+        run: |
+          ./build/vessel_check_artefacts/Release/vessel_check.exe play | tee play.log
+          echo "::notice title=Play checks::$(tail -1 play.log)"
+
+      - name: Hosted VST3 (MIDI and sidechain reach the plugin)
+        run: |
+          ./build/vessel_check_artefacts/Release/vessel_check.exe host "build/src/Vessel_artefacts/Release/VST3/Vessel.vst3" | tee host.log
+          echo "::notice title=Hosted VST3::$(grep -c '^ok' host.log) ok, $(grep -c '^FAILED' host.log) failed"
+
       - name: Factory preset audio check
         run: |
           ./build/vessel_check_artefacts/Release/vessel_check.exe presets | tee presets.log
@@ -103,6 +115,7 @@ jobs:
           $C snapshot screenshots/shatter-1200.png 1200 easy-shatter 33
           $C snapshot screenshots/seal-1200.png 1200 easy-seal 2
           $C snapshot screenshots/vessel-1200.png 1200 vessel 7
+          $C snapshot screenshots/play-1200.png 1200 play 58
           $C snapshot screenshots/fx-1200.png 1200 fx 46
           $C snapshot screenshots/mod-1200.png 1200 mod 8
           $C snapshot screenshots/global-1200.png 1200 global 8

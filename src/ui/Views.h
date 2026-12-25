@@ -36,6 +36,8 @@ public:
         octave = store.segment (P::bdOctave, { "1", "2", "3", "4", "5", "6" }, b, "Octave", 1);
         chord = store.choice (P::bdChord, b);
         excite = store.segment (P::bdExcite, { "Input", "Hits", "Noise" }, b);
+        midiTune = store.segment (P::midiTune, Choices::midiTuneModes, b);          // 1.1
+        ringFrom = store.segment (P::ringFrom, Choices::ringSources, theme::stage (4));
         pitch = store.knob (P::bdPitch, b);
         decay = store.knob (P::bdDecay, b);
         bodyMix = store.knob (P::bdMix, b);
@@ -43,7 +45,7 @@ public:
         mix = store.knob (P::mix, theme::global);
         output = store.knob (P::outGain, theme::global);
 
-        for (auto* c : std::initializer_list<juce::Component*> { &materials, tune, root, octave, chord, excite, pitch, decay, bodyMix, spread,
+        for (auto* c : std::initializer_list<juce::Component*> { &materials, tune, root, octave, chord, excite, midiTune, ringFrom, pitch, decay, bodyMix, spread,
                                                                  &vessel, seal.get(), shatter.get(), &sealMode, &shatterMode,
                                                                  &macros, &stages, mix, output })
             addAndMakeVisible (c);
@@ -64,6 +66,8 @@ public:
         chord->setEnabled (t == 2);
         root->setEnabled (t != 0);
         octave->setEnabled (t != 0);
+        // 1.1: Ring From only matters with a sidechain connected (still settable without one).
+        ringFrom->setAlpha (proc.uiKeyConnected.load() ? 1.0f : 0.55f);
     }
 
     void paint (juce::Graphics& g) override
@@ -97,6 +101,9 @@ public:
         row = l.removeFromTop (54);
         chord->setBounds (row.removeFromLeft (row.getWidth() / 2).reduced (2, 2));
         excite->setBounds (row.reduced (2, 2));
+        row = l.removeFromTop (54);   // 1.1
+        midiTune->setBounds (row.removeFromLeft (row.getWidth() / 2).reduced (2, 2));
+        ringFrom->setBounds (row.reduced (2, 2));
         l.removeFromTop (juce::jmax (8, (l.getHeight() - 112) / 2));
         auto knobs = l.removeFromTop (112);
         const int kw = knobs.getWidth() / 4;
@@ -132,6 +139,7 @@ private:
     MacroBank macros;
     StageSwitches stages;
     juce::Component *tune = nullptr, *root = nullptr, *octave = nullptr, *chord = nullptr, *excite = nullptr;
+    juce::Component *midiTune = nullptr, *ringFrom = nullptr;
     Knob *pitch = nullptr, *decay = nullptr, *bodyMix = nullptr, *spread = nullptr, *mix = nullptr, *output = nullptr;
     juce::Rectangle<int> leftPanel, rightPanel, stagesTitle;
 };
@@ -141,11 +149,11 @@ class ProView : public juce::Component
 {
 public:
     explicit ProView (VesselProcessor& p)
-        : vesselPage (p), fxPage (p), modPage (p), globalPage (p), vessel (p), seal (makeSeal (p)), shatter (makeShatter (p)),
+        : vesselPage (p), playPage (p), fxPage (p), modPage (p), globalPage (p), vessel (p), seal (makeSeal (p)), shatter (makeShatter (p)),
           macros (p, Knob::Size::medium)
     {
-        const char* names[4] = { "VESSEL", "FX", "MOD", "GLOBAL" };
-        for (int i = 0; i < 4; ++i)
+        const char* names[kPages] = { "VESSEL", "PLAY", "FX", "MOD", "GLOBAL" };
+        for (int i = 0; i < kPages; ++i)
         {
             tabs[i].setButtonText (names[i]);
             tabs[i].setClickingTogglesState (false);
@@ -154,13 +162,14 @@ public:
             addAndMakeVisible (tabs[i]);
         }
         tabs[0].setTooltip ("Pour and the Body: material, tuning, decay, warp and modes");
-        tabs[1].setTooltip ("Fracture, Liquid, Echo and Space");
-        tabs[2].setTooltip ("LFOs, envelope, drift and the modulation matrix");
-        tabs[3].setTooltip ("Levels, output, Seal and Shatter settings, tempo and seed");
+        tabs[1].setTooltip ("MIDI Tune and Note Strike, the Key (sidechain) input, MIDI pads and MIDI Learn");
+        tabs[2].setTooltip ("Fracture, Liquid, Echo and Space");
+        tabs[3].setTooltip ("LFOs, envelope, drift and the modulation matrix");
+        tabs[4].setTooltip ("Levels, output, Seal and Shatter settings, tempo and seed");
         vessel.setCompact (true);
         seal->setCompact (true);
         shatter->setCompact (true);
-        for (auto* c : std::initializer_list<juce::Component*> { &vesselPage, &fxPage, &modPage, &globalPage, &vessel,
+        for (auto* c : std::initializer_list<juce::Component*> { &vesselPage, &playPage, &fxPage, &modPage, &globalPage, &vessel,
                                                                  seal.get(), shatter.get(), &macros })
             addAndMakeVisible (c);
         showPage (0);
@@ -168,9 +177,9 @@ public:
 
     void showPage (int page)
     {
-        current = juce::jlimit (0, 3, page);
-        juce::Component* pages[4] = { &vesselPage, &fxPage, &modPage, &globalPage };
-        for (int i = 0; i < 4; ++i)
+        current = juce::jlimit (0, kPages - 1, page);
+        juce::Component* pages[kPages] = { &vesselPage, &playPage, &fxPage, &modPage, &globalPage };
+        for (int i = 0; i < kPages; ++i)
         {
             pages[i]->setVisible (i == current);
             tabs[i].setToggleState (i == current, juce::dontSendNotification);
@@ -182,8 +191,9 @@ public:
         switch (current)
         {
             case 0: vesselPage.tick(); break;
-            case 1: fxPage.tick(); break;
-            case 2: modPage.tick(); break;
+            case 1: playPage.tick(); break;
+            case 2: fxPage.tick(); break;
+            case 3: modPage.tick(); break;
             default: globalPage.tick(); break;
         }
         vessel.tick();
@@ -206,7 +216,7 @@ public:
         auto tabRow = r.removeFromTop (34);
         for (auto& t : tabs) { t.setBounds (tabRow.removeFromLeft (110).reduced (2, 2)); }
         r.removeFromTop (8);
-        for (auto* pg : std::initializer_list<juce::Component*> { &vesselPage, &fxPage, &modPage, &globalPage }) pg->setBounds (r);
+        for (auto* pg : std::initializer_list<juce::Component*> { &vesselPage, &playPage, &fxPage, &modPage, &globalPage }) pg->setBounds (r);
 
         auto s = sidePanel.reduced (12, 12);
         vessel.setBounds (s.removeFromTop (250));
@@ -220,8 +230,10 @@ public:
     }
 
 private:
-    juce::TextButton tabs[4];
+    static constexpr int kPages = 5;
+    juce::TextButton tabs[kPages];
     VesselPage vesselPage;
+    PlayPage playPage;   // 1.1
     FxPage fxPage;
     ModPage modPage;
     GlobalPage globalPage;

@@ -7,7 +7,32 @@ using namespace juce;
 
 PresetManager::PresetManager (VesselProcessor& p) : proc (p)
 {
+    loadFavorites();
     refreshUserPresets();
+}
+
+// ---------------------------------------------------------------------------
+// Favorites (1.1)
+static File favoritesFile() { return PresetManager::getUserPresetFolder().getParentDirectory().getChildFile ("Favorites.txt"); }
+
+void PresetManager::loadFavorites()
+{
+    favorites.clear();
+    const auto f = favoritesFile();
+    if (! f.existsAsFile()) return;
+    favorites.addLines (f.loadFileAsString());
+    favorites.removeEmptyStrings();
+    favorites.removeDuplicates (false);
+}
+
+void PresetManager::toggleFavorite (const Entry& e)
+{
+    loadFavorites();   // another Vessel may have changed the list since
+    const auto key = favoriteKey (e);
+    if (favorites.contains (key)) favorites.removeString (key); else favorites.add (key);
+    const auto f = favoritesFile();
+    if (f.getParentDirectory().createDirectory()) f.replaceWithText (favorites.joinIntoString ("\n"));
+    sendChangeMessage();
 }
 
 File PresetManager::getUserPresetFolder()
@@ -226,27 +251,80 @@ void PresetManager::randomize (std::uint32_t seed)
     static constexpr P bodyTargets[] = { P::bdBright, P::bdDecay, P::fill, P::bdInharm, P::bdSpread };
     fp.routes.push_back ({ Src::lfo1, bodyTargets[ri (5)], rf (0.08f, 0.22f) * (rng.nextBool() ? 1.0f : -1.0f) });
 
+    // 1.1 (drawn last, so everything above rolls as it did in 1.0): now and then the
+    // vessel is one of the new materials, Steel or Stone.
+    if (rng.nextFloat() < 0.2f)
+        v.push_back ({ P::bdMaterial, (float) (8 + ri (2)) });
+
     applyTree (buildFactoryPatch (fp), "Poured #" + String ((int) (seed % 10000)));
     currentIndex = -1;
     sendChangeMessage();
 }
 
 // ---------------------------------------------------------------------------
+void PresetManager::setSlotState (int slot, const ValueTree& t)
+{
+    const ScopedLock sl (slotLock);
+    slots[slot] = t;
+}
+
 void PresetManager::selectSlot (int slot)
 {
     slot = slot == 0 ? 0 : 1;
-    if (slot == activeSlot) return;
-    slots[activeSlot] = proc.getPatchState();
-    if (! slots[slot].isValid()) slots[slot] = slots[activeSlot].createCopy();
-    proc.undo.beginNewTransaction ("A/B");
-    proc.applyPatchState (slots[slot].createCopy(), true);
-    activeSlot = slot;
+    if (slot != activeSlot)
+    {
+        setSlotState (activeSlot, proc.getPatchState());
+        if (! slots[slot].isValid()) setSlotState (slot, slots[activeSlot].createCopy());
+        proc.undo.beginNewTransaction ("A/B");
+        // One sound change: the slot's sound, the other slot for Morph, and Morph itself
+        // moved to the slot you picked (0% = A, 100% = B), all swapped together.
+        lowkei::SoundChangeGate::Scope change (proc.soundGate);
+        proc.applyPatchState (slots[slot].createCopy(), true);
+        activeSlot = slot;
+        publish();
+        proc.setParamReal (idx (P::abMorph), (float) slot);
+    }
+    else if (proc.morphHasOther())
+        proc.setParamReal (idx (P::abMorph), (float) slot);   // back to this slot's own sound
     sendChangeMessage();
 }
 
 void PresetManager::copyActiveToOther()
 {
-    slots[1 - activeSlot] = proc.getPatchState();
+    setSlotState (1 - activeSlot, proc.getPatchState());
+    publish();
+    sendChangeMessage();
+}
+
+void PresetManager::publish() { proc.publishCompare (slots[1 - activeSlot], activeSlot == 1); }
+
+void PresetManager::writeCompare (ValueTree& root) const
+{
+    const ScopedLock sl (slotLock);
+    const auto& other = slots[1 - activeSlot];
+    if (! other.isValid()) return;
+    ValueTree compare ("COMPARE");
+    compare.setProperty ("active", activeSlot, nullptr);
+    compare.appendChild (other.createCopy(), nullptr);
+    root.appendChild (compare, nullptr);
+}
+
+void PresetManager::readCompare (const ValueTree& compare)
+{
+    const auto other = compare.getChild (0);
+    {
+        const ScopedLock sl (slotLock);
+        const bool valid = other.isValid();   // not valid: a 1.0 project, or A/B never used
+        activeSlot = valid ? jlimit (0, 1, (int) compare.getProperty ("active", 0)) : 0;
+        slots[activeSlot] = {};
+        slots[1 - activeSlot] = valid ? other.createCopy() : ValueTree();
+    }
+    // The other slot reaches the audio thread with a sound change, like any loaded state.
+    if (other.isValid() || proc.morphHasOther())
+    {
+        lowkei::SoundChangeGate::Scope change (proc.soundGate);
+        publish();
+    }
     sendChangeMessage();
 }
 

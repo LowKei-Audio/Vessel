@@ -48,11 +48,23 @@ public:
 
     void restoreSelectionFromState();
 
+    // Favorites (1.1), kept in Documents\Vessel\Favorites.txt.
+    bool isFavorite (const Entry& e) const { return favorites.contains (favoriteKey (e)); }
+    void toggleFavorite (const Entry& e);
+
+    // 1.1: the other A/B slot in the saved project, so Morph survives a reload.
+    void writeCompare (juce::ValueTree& root) const;      // any thread
+    void readCompare (const juce::ValueTree& compare);
+
     // Builds the full patch tree for a factory preset (also used by tests).
     juce::ValueTree buildFactoryPatch (const FactoryPreset& fp) const;
 
 private:
     void step (int delta);
+    void publish();   // tell the processor about the other slot (Morph)
+    void setSlotState (int slot, const juce::ValueTree& t);
+    static juce::String favoriteKey (const Entry& e) { return e.category + "/" + e.name; }
+    void loadFavorites();
     void applyTree (const juce::ValueTree& tree, const juce::String& name);
 
     VesselProcessor& proc;
@@ -60,6 +72,8 @@ private:
     int currentIndex = 0;
     int activeSlot = 0;
     juce::ValueTree slots[2];
+    juce::CriticalSection slotLock;   // a host may save (writeCompare) off the message thread
+    juce::StringArray favorites;
 };
 
 } // namespace vessel

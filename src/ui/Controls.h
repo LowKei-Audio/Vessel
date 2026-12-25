@@ -3,7 +3,7 @@
 //   Knob       - rotary + legend + value; shows its modulation range and the
 //                live (modulated / Shattered) position. Double-click resets.
 //                Right-click: modulate with a source, assign to a macro,
-//                remove modulation, reset.
+//                remove modulation, reset, MIDI Learn.
 //   LedButton  - one-click on/off with a glowing LED (bool params)
 //   SegmentSwitch - one-click choice between a few labelled options
 //   ChoiceBox  - compact drop-down for long choice lists (types, divisions)
@@ -16,6 +16,36 @@
 
 namespace vessel
 {
+
+// ---------------------------------------------------------------------------
+// MIDI Learn (1.1) for any control's right-click menu: learn the next controller that
+// moves, or forget the current one. `index` is the parameter's table index.
+namespace midimenu
+{
+    constexpr int kLearn = 9001, kForget = 9002;
+
+    inline void add (juce::PopupMenu& m, VesselProcessor& p, int index)
+    {
+        const int host = p.hostIndex (index), cc = p.midiLearn.ccForParam (host);
+        const bool learning = p.midiLearn.learningParam() == host;
+        m.addSeparator();
+        m.addItem (kLearn, learning ? "MIDI Learn: move a control now... (click to cancel)" : "MIDI Learn");
+        m.addItem (kForget, cc >= 0 ? "Forget MIDI (CC " + juce::String (cc) + ")" : juce::String ("Forget MIDI"), cc >= 0);
+    }
+
+    /** True when `result` was one of the MIDI items (and has been handled). */
+    inline bool handle (int result, VesselProcessor& p, int index)
+    {
+        const int host = p.hostIndex (index);
+        if (result == kLearn)
+        {
+            if (p.midiLearn.learningParam() == host) p.midiLearn.cancelLearning(); else p.midiLearn.startLearning (host);
+            return true;
+        }
+        if (result == kForget) { p.midiLearn.clearParam (host); return true; }
+        return false;
+    }
+}
 
 // ---------------------------------------------------------------------------
 class Knob : public juce::Component, public juce::SettableTooltipClient
@@ -57,6 +87,8 @@ public:
     {
         const float live = proc.uiNorm[(size_t) index].load (std::memory_order_relaxed);
         float depth = 0.0f;
+        const bool learnNow = proc.midiLearn.learningParam() == proc.hostIndex (index);
+        if (learnNow != learning) { learning = learnNow; repaint(); }
         for (int s : proc.routesTo (index)) depth += std::abs (proc.getSlot (s).amount);
         if (std::abs (live - lastLive) > 0.002f || std::abs (depth - lastDepth) > 0.001f)
         {
@@ -74,9 +106,9 @@ public:
         const float ls = size == Size::large ? 13.0f : (size == Size::small ? 10.0f : 11.0f);
         const float vs = size == Size::large ? 14.0f : (size == Size::small ? 11.0f : 12.0f);
         theme::legend (g, name, labelArea, isEnabled() ? theme::textDim : theme::textFaint, ls);
-        g.setColour (isEnabled() ? theme::text : theme::textFaint);
-        g.setFont (theme::font (vs));
-        g.drawText (valueText, valueArea, juce::Justification::centred, false);
+        g.setColour (learning ? theme::shatter : (isEnabled() ? theme::text : theme::textFaint));
+        g.setFont (theme::font (vs, learning));
+        g.drawText (learning ? juce::String ("Move a CC...") : valueText, valueArea, juce::Justification::centred, false);
     }
 
     void resized() override
@@ -106,6 +138,8 @@ private:
             juce::PopupMenu mod;
             for (int s = (int) Src::lfo1; s <= (int) Src::drift; ++s)
                 mod.addItem (kModBase + s, sourceNames()[s]);
+            for (int s = (int) Src::key; s <= (int) Src::key; ++s)
+                mod.addItem (kModBase + s, sourceNames()[s]);
             m.addSubMenu ("Modulate with", mod);
             juce::PopupMenu mac;
             for (int k = 0; k < kNumMacros; ++k)
@@ -114,9 +148,11 @@ private:
             m.addItem (kRemove, "Remove modulation", ! proc.routesTo (index).isEmpty());
         }
         m.addItem (kReset, "Reset to default");
+        midimenu::add (m, proc, index);
 
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [this] (int r)
         {
+            if (r <= 0 || midimenu::handle (r, proc, index)) return;
             const auto& dd = def (index);
             if (r == kReset)
             {
@@ -154,6 +190,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
     juce::Rectangle<float> labelArea, valueArea;
     float lastLive = -1.0f, lastDepth = -1.0f;
+    bool learning = false;   // waiting for a MIDI controller
 };
 
 // ---------------------------------------------------------------------------

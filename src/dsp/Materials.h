@@ -6,7 +6,8 @@
 // rings and how fast the high modes die. Ratios come from the physics of each
 // shape (wine glass shell modes, a singing bowl's beating doublets, a church
 // bell's hum/prime/tierce/quint/nominal, a free metal plate, a drum membrane's
-// Bessel zeros, a wooden box, a clay jar, a closed tube's odd harmonics).
+// Bessel zeros, a wooden box, a clay jar, a closed tube's odd harmonics; 1.1: a
+// handpan's tuned partials and a stone slab's bar modes).
 //
 // Tunings decide the fundamental (Free in Hz, a Note, or a Chord). In Chord
 // mode the modes are re-tuned to chord tones stacked up the octaves, and the
@@ -21,7 +22,7 @@ namespace vessel::dsp
 {
 
 inline constexpr int kMaxModes = 16;
-inline constexpr int kNumMaterials = 8;
+inline constexpr int kNumMaterials = 10;   // 1.1: Steel and Stone appended (indices 8, 9)
 
 struct Material
 {
@@ -53,6 +54,15 @@ inline const std::array<Material, kNumMaterials>& materials()
           0.7f, 0.6f, 0.3f, 0.5f, 0.0f },
         { "Skin",    { 1.0f, 1.594f, 2.136f, 2.296f, 2.653f, 2.918f, 3.156f, 3.501f, 3.600f, 4.060f, 4.154f, 4.601f, 4.832f, 4.903f, 5.131f, 5.412f },
           0.5f, 0.12f, 0.9f, 1.4f, -0.2f },
+        // 1.1. Steel: a handpan / steel pan note, tuned fundamental, octave and twelfth
+        // (1 : 2 : 3), each with a close twin that beats slowly, then the shell's own
+        // inharmonic modes above.
+        { "Steel",   { 1.0f, 2.0f, 3.0f, 1.0035f, 2.006f, 4.02f, 5.08f, 6.27f, 7.11f, 8.43f, 9.72f, 11.3f, 12.9f, 14.7f, 16.4f, 18.3f },
+          0.62f, 1.15f, 0.5f, 0.75f, 0.05f },
+        // 1.1. Stone: a struck stone slab (lithophone). The free-bar bending modes
+        // (1, 2.756, 5.404, 8.933 ...) interleaved with the slab's twisting modes: dry and woody-hard.
+        { "Stone",   { 1.0f, 1.62f, 2.756f, 3.25f, 5.404f, 5.93f, 8.933f, 9.47f, 13.34f, 14.1f, 18.64f, 19.5f, 24.81f, 26.0f, 31.87f, 33.4f },
+          0.55f, 0.45f, 0.62f, 1.05f, -0.1f },
     } };
     return m;
 }
@@ -77,11 +87,26 @@ enum class TuneMode { free = 0, note, chord };
 
 inline float midiToHz (float note) noexcept { return 440.0f * std::exp2 ((note - 69.0f) / 12.0f); }
 
+// 1.1: a chord you play (MIDI Tune: Chord): the held notes as semitones above the
+// lowest one, ascending, stacked up the octaves like the built-in chords.
+struct PlayedChord
+{
+    int count = 0;                          // 0 = none: use the Chord list
+    std::array<int, kMaxModes> semis {};    // semis[0] = 0
+};
+
 // Frequency ratio of mode k relative to the fundamental, before warping.
-inline float modeRatio (TuneMode mode, int material, int chord, int k) noexcept
+inline float modeRatio (TuneMode mode, int material, int chord, int k, const PlayedChord* played = nullptr) noexcept
 {
     const auto& mat = materials()[(size_t) std::clamp (material, 0, kNumMaterials - 1)];
     if (mode != TuneMode::chord) return mat.ratio[(size_t) k];
+    if (played != nullptr && played->count > 0)
+    {
+        // Each octave of the stack starts above the top note, so a spread chord never overlaps itself.
+        const int span = (played->semis[(size_t) (played->count - 1)] / 12 + 1) * 12;
+        const int semis = played->semis[(size_t) (k % played->count)] + span * (k / played->count);
+        return std::exp2 ((float) std::min (semis, 96) / 12.0f);
+    }
     const auto& c = chords()[(size_t) std::clamp (chord, 0, kNumChords - 1)];
     const int semis = c.semis[(size_t) (k % c.count)] + 12 * (k / c.count);
     return std::exp2 ((float) semis / 12.0f);

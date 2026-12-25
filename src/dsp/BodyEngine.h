@@ -50,6 +50,9 @@ struct BodyParams
     float seal = 0.0f;           // 0..1 (ramped): hold the ring, stop new input
     float mix = 0.7f;
     std::uint32_t seed = 1;
+    // 1.1
+    int ringFrom = 0;            // 0 = the input, 1 = the Key input, 2 = both
+    PlayedChord played;          // MIDI Tune: Chord (count 0 = the Chord list)
 };
 
 class BodyEngine : public Module
@@ -108,6 +111,7 @@ public:
 
         const auto& mat = materials()[(size_t) std::clamp (p.material, 0, kNumMaterials - 1)];
         fundamental = baseFrequency (p);
+        ringSec = std::clamp (p.decaySec, 0.02f, 30.0f) * mat.decayMul;   // 1.1: how long a strike rings
         const float fillMul = 1.0f / std::sqrt (1.0f + 1.8f * p.fill * p.fill);
         const float warp = 1.0f + 0.22f * std::clamp (p.inharm, -1.0f, 1.0f);
         const float bright = std::clamp (p.brightness + mat.brightBias, -1.5f, 1.5f);
@@ -122,7 +126,7 @@ public:
 
         for (int k = 0; k < kMaxModes; ++k)
         {
-            const float ratio = std::pow (std::max (0.05f, modeRatio (p.tune, p.material, p.chord, k)), warp);
+            const float ratio = std::pow (std::max (0.05f, modeRatio (p.tune, p.material, p.chord, k, &p.played)), warp);
 
             // Slosh: each mode wobbles on its own phase; turbulence adds a random part.
             drift[(size_t) k].setRate (0.4f + 0.25f * (float) k);
@@ -131,6 +135,17 @@ public:
                                          + 0.03f * p.turbulence * d);
             const float target = fundamental * ratio * fillMul * (1.0f + wob);
             auto& f = freq[(size_t) k];
+            // 1.1: a sound change that retunes a ringing mode far upwards (a long, low tail
+            // into a high, bright vessel) carries that tail's energy up with it, where it
+            // is heard as a tick: Sidechain Gong into Hats Ring Crystal clicked at 7.5x the
+            // limit. Up to two octaves nothing changes (as in 1.0); beyond that the ring is
+            // scaled down by the extra ratio squared, so its curvature stays level.
+            if (jumpTuning && f > 0.0f && target > 4.0f * f)
+            {
+                const float beyond = 4.0f * f / target;
+                const float keep = beyond * beyond;
+                for (auto& ch : state) { ch[(size_t) k].re *= keep; ch[(size_t) k].im *= keep; }
+            }
             f = f <= 0.0f ? target : f + glideCoeff * (target - f);
 
             // Level: material roll-off, brightness tilt, fade out near Nyquist.
@@ -193,12 +208,20 @@ public:
             const float inGain = 1.0f - seal;
             const float lock = std::min (1.0f, seal * 4.0f);   // the ring locks well before the input has faded
 
-            // Excitation.
+            // Excitation: what rings the modes. 1.1: the Key input instead of (or with) the
+            // input; the input still passes through, blended by Mix as always.
+            float src[2] = { io[0][i], io[1][i] };
+            if (key[0] != nullptr && params.ringFrom != 0)
+            {
+                const float kl = keyGain * key[0][i], kr = keyGain * key[1][i];
+                if (params.ringFrom == 1) { src[0] = kl; src[1] = kr; }
+                else                      { src[0] += kl; src[1] += kr; }
+            }
             float ex[2];
-            const float pin = 0.5f * (io[0][i] * io[0][i] + io[1][i] * io[1][i]) * inGain;
+            const float pin = 0.5f * (src[0] * src[0] + src[1] * src[1]) * inGain;
             for (int c = 0; c < 2; ++c)
             {
-                const float x = io[c][i];
+                const float x = src[c];
                 const float a = std::abs (x);
                 envFast[c] = a > envFast[c] ? a + aFast * (envFast[c] - a) : a + rFast * (envFast[c] - a);
                 if (detectorMode == 0)
@@ -218,6 +241,34 @@ public:
                 }
                 if (extra[c] != nullptr) ex[c] += extraGain * extra[c][i];
                 ex[c] *= inGain;
+            }
+
+            // 1.1: a strike (a MIDI note, the STRIKE pad) plucks every mode at once, like a
+            // mallet: into the real part, so each ring starts from zero, as a sine, spread
+            // over a 1.5 ms raised-cosine contact (which also softens the very top, as a
+            // real mallet does). Scaled by the auto level, so a strike rings at the same
+            // level whatever is playing.
+            if (strikePending > 0.0f && malletLeft <= 0)
+            {
+                float sum = 0.0f;
+                for (int k = 0; k < kMaxModes; ++k) sum += ampT[(size_t) k];
+                malletAmount = kStrikeLevel * strikePending / (std::max (sum, 1.0e-3f) * std::max (agc, 0.05f));
+                malletLen = malletLeft = std::max (8, (int) std::lround (0.0015f * fs));
+                // Hold the auto level for the ring (up to 4 s) unless the input is within
+                // 12 dB of the strike's own level.
+                const float ref = 0.25f * kStrikeLevel * strikePending;
+                strikeRefPow = ref * ref;
+                strikeHoldLeft = (int) std::lround (std::min (4.0f, ringSec) * fs);
+                strikePending = 0.0f;
+            }
+            if (malletLeft > 0)
+            {
+                const int pos = malletLen - malletLeft--;
+                const float w = (1.0f - std::cos (kTwoPi * ((float) pos + 0.5f) / (float) malletLen)) / (float) malletLen;   // sums to 1
+                const float a = malletAmount * w;
+                for (int k = 0; k < kMaxModes; ++k)
+                    for (int c = 0; c < 2; ++c)
+                        state[(size_t) c][(size_t) k].re += a * ampT[(size_t) k] * panG[c][(size_t) k];
             }
 
             float y[2] = { 0.0f, 0.0f };
@@ -245,7 +296,12 @@ public:
             const float pout = 0.5f * (yl * yl + yr * yr);
             inPow = pin + powCoeff * (inPow - pin);
             outPow = pout + powCoeff * (outPow - pout);
-            if (inPow > 1.0e-7f && seal < 0.5f)
+            // 1.1: while a strike rings over a quieter input (or none), the auto level
+            // holds: otherwise it would level the strike down to a fading input (by up
+            // to 20 dB). With no strike this is exactly 1.0's auto level.
+            const bool strikeOwns = strikeHoldLeft > 0 && inPow < strikeRefPow;
+            if (strikeHoldLeft > 0) --strikeHoldLeft;
+            if (inPow > 1.0e-7f && seal < 0.5f && ! strikeOwns)
             {
                 const float target = std::clamp (std::sqrt (inPow / (outPow + 1.0e-12f)), 0.1f, 40.0f);
                 agc += (target < agc ? agcDown : agcUp) * (target - agc);
@@ -279,6 +335,17 @@ public:
             uiLevel[(size_t) k] = std::max (lvl, uiLevel[(size_t) k] * 0.9f);
         }
     }
+
+    // 1.1: the Key (sidechain) input for the next process() call, used as Ring From
+    // says. Pass nullptr when no Key is connected: the vessel then rings from the input.
+    void setKeyInput (const float* l, const float* r, float gain) noexcept
+    {
+        key[0] = l; key[1] = l != nullptr ? (r != nullptr ? r : l) : nullptr; keyGain = gain;
+    }
+
+    // 1.1: strike the vessel at the start of the next process() call (0..1, velocity
+    // times Note Strike). Strikes in the same block add up, to a ceiling.
+    void strike (float amount) noexcept { strikePending = std::min (1.5f, strikePending + std::max (0.0f, amount)); }
 
     // Extra signal that only rings the modes (Echo Return) for the next
     // process() call. Pass nullptr to clear.
@@ -330,6 +397,11 @@ private:
     float envFast[2] {}, envSlow[2] {};
     const float* extra[2] { nullptr, nullptr };
     float extraGain = 0.0f;
+    const float* key[2] { nullptr, nullptr };   // 1.1
+    float keyGain = 1.0f, strikePending = 0.0f, malletAmount = 0.0f;
+    int malletLeft = 0, malletLen = 72, strikeHoldLeft = 0;
+    float strikeRefPow = 0.0f, ringSec = 2.0f;
+    static constexpr float kStrikeLevel = 1.0f;    // full velocity at 100%: the body alone peaks near -10 dBFS (its modes add out of phase)
     float aFast = 0.0f, rFast = 0.0f, aSlow = 0.0f, rSlow = 0.0f;
     float powCoeff = 0.999f, agcDown = 0.001f, agcUp = 0.0001f;   // auto-level smoothing
     float inPow = 0.0f, outPow = 0.0f, agc = 1.0f, energy = 0.0f, fundamental = 220.0f;

@@ -46,7 +46,9 @@ namespace
 using namespace dsp;
 
 // Choice indices, for readability.
-namespace Mat { enum { glass = 0, crystal, bronze, iron, wood, clay, tube, skin }; }
+namespace Mat { enum { glass = 0, crystal, bronze, iron, wood, clay, tube, skin, steel /* 1.1 */, stone }; }
+namespace Mt { enum { off = 0, follow, chord }; }        // 1.1 MIDI Tune
+namespace Ring { enum { input = 0, key, both }; }        // 1.1 Ring From
 namespace Tun { enum { free = 0, note, chord }; }
 namespace Note { enum { C = 0, Cs, D, Ds, E, F, Fs, G, Gs, A, As, B }; }
 namespace Ch { enum { octaves = 0, fifths, major, minor, sus2, sus4, maj7, min7, dom7, min9, add9, dim }; }
@@ -340,6 +342,114 @@ std::vector<FactoryPreset> build()
         "Metallic, ring-modulated speech in a steel bowl.",
         { { P::bdMaterial, Mat::iron }, { P::bdTune, Tun::free }, { P::bdPitch, 140.0f }, { P::bdMix, 0.5f }, { P::bdDecay, 0.6f },
           { P::frOn, on }, { P::frMix, 0.5f }, { P::frShard, 0.6f }, { P::frCrack, 0.0f }, { P::frFold, 0.0f } } });
+
+    // ======================================================================= 1.1: Steel & Stone
+    v.push_back ({ "Handpan Drift", "Steel & Stone",
+        "A handpan note on every hit, ringing long with a slow shimmer of water. Lovely on percussion loops.",
+        { { P::bdMaterial, Mat::steel }, { P::bdExcite, Ex::transients }, { P::bdRoot, Note::D }, { P::bdOctave, 3 },
+          { P::bdMix, 0.5f }, { P::bdDecay, 3.5f }, { P::bdSpread, 0.4f }, { P::poStrike, 0.4f },
+          { P::lqOn, on }, { P::lqSlosh, 0.15f }, { P::lqMix, 0.2f }, { P::lqRate, 0.2f },
+          { P::spOn, on }, { P::spMix, 0.25f }, { P::spDecay, 4.0f } } });
+    v.push_back ({ "Steel Pan Chords", "Steel & Stone",
+        "A steel pan tuned to a major seventh: hits bounce off it in key, with ping-pong echoes.",
+        { { P::bdMaterial, Mat::steel }, { P::bdTune, Tun::chord }, { P::bdChord, Ch::maj7 }, { P::bdRoot, Note::G }, { P::bdOctave, 3 },
+          { P::bdExcite, Ex::transients }, { P::bdMix, 0.45f }, { P::bdDecay, 1.8f },
+          { P::ecOn, on }, { P::ecDiv, Div::d8D }, { P::ecMix, 0.22f }, { P::ecFeedback, 0.35f }, { P::ecPingPong, on } } });
+    v.push_back ({ "Sky Tongue", "Steel & Stone",
+        "A tongue drum bowed by your sound into a sus2 halo, rising out of a shimmering hall.",
+        { { P::bdMaterial, Mat::steel }, { P::bdTune, Tun::chord }, { P::bdChord, Ch::sus2 }, { P::bdRoot, Note::E }, { P::bdOctave, 4 },
+          { P::bdExcite, Ex::noise }, { P::bdMix, 0.45f }, { P::bdDecay, 5.0f },
+          { P::spOn, on }, { P::spMix, 0.35f }, { P::spDecay, 7.0f }, { P::spShimmer, 0.35f }, { P::spSize, 0.8f } } });
+    v.push_back ({ "Stone Marimba", "Steel & Stone",
+        "Short, woody-hard stone bars under every hit, in a small room. Tight on drums and plucks.",
+        { { P::bdMaterial, Mat::stone }, { P::bdExcite, Ex::transients }, { P::bdRoot, Note::C }, { P::bdOctave, 4 },
+          { P::bdMix, 0.5f }, { P::bdDecay, 0.9f }, { P::poStrike, 0.5f },
+          { P::spOn, on }, { P::spMix, 0.15f }, { P::spDecay, 1.2f }, { P::spSize, 0.35f } } });
+    v.push_back ({ "Temple Slab", "Steel & Stone",
+        "A great stone slab tuned in fifths, low and long, in a deep hall.",
+        { { P::bdMaterial, Mat::stone }, { P::bdTune, Tun::chord }, { P::bdChord, Ch::fifths }, { P::bdRoot, Note::A }, { P::bdOctave, 2 },
+          { P::bdMix, 0.45f }, { P::bdDecay, 2.8f }, { P::poLowCut, 120.0f },
+          { P::spOn, on }, { P::spMix, 0.3f }, { P::spDecay, 6.0f }, { P::spSize, 0.9f } } });
+    v.push_back ({ "Basalt Bells", "Steel & Stone",
+        "Stretched, clangy stone tuned freely, with a few metallic shards. Dark and strange.",
+        { { P::bdMaterial, Mat::stone }, { P::bdTune, Tun::free }, { P::bdPitch, 330.0f }, { P::bdInharm, 0.3f },
+          { P::bdMix, 0.45f }, { P::bdDecay, 2.0f },
+          { P::frOn, on }, { P::frMix, 0.25f }, { P::frShard, 0.35f }, { P::frCrack, 0.0f }, { P::frFold, 0.0f } } });
+    v.push_back ({ "Steel Rain", "Steel & Stone",
+        "High steel notes scattered by every hit, rippling and echoing like rain on a pan.",
+        { { P::bdMaterial, Mat::steel }, { P::bdExcite, Ex::transients }, { P::bdRoot, Note::A }, { P::bdOctave, 5 },
+          { P::bdMix, 0.4f }, { P::bdDecay, 2.2f },
+          { P::lqOn, on }, { P::lqRipple, 0.45f }, { P::lqMix, 0.35f }, { P::lqRate, 0.6f },
+          { P::ecOn, on }, { P::ecDiv, Div::d16 }, { P::ecMix, 0.2f }, { P::ecFeedback, 0.45f }, { P::ecPingPong, on } } });
+
+    // ======================================================================= 1.1: Playable (MIDI Tune)
+    v.push_back ({ "Play the Handpan", "Playable",
+        "Send MIDI to Vessel: each note tunes the handpan and strikes it. Your track still rings it too.",
+        { { P::bdMaterial, Mat::steel }, { P::midiTune, Mt::follow }, { P::noteStrike, 0.85f }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::D }, { P::bdOctave, 3 }, { P::bdMix, 0.6f }, { P::bdDecay, 3.0f }, { P::bdGlide, 0.0f },
+          { P::spOn, on }, { P::spMix, 0.25f }, { P::spDecay, 3.5f } } });
+    v.push_back ({ "Chord Bowl", "Playable",
+        "Hold a chord on your keyboard: its notes become the singing bowl's modes, bowed by your sound.",
+        { { P::bdMaterial, Mat::crystal }, { P::midiTune, Mt::chord }, { P::noteStrike, 0.4f }, { P::bdExcite, Ex::noise },
+          { P::bdTune, Tun::chord }, { P::bdChord, Ch::minor }, { P::bdRoot, Note::A }, { P::bdOctave, 3 },
+          { P::bdMix, 0.5f }, { P::bdDecay, 5.0f }, { P::spOn, on }, { P::spMix, 0.3f }, { P::spDecay, 6.0f } } });
+    v.push_back ({ "Bell Keys", "Playable",
+        "A church bell you play from MIDI: each note rings it at that pitch, with an echo trailing behind.",
+        { { P::bdMaterial, Mat::bronze }, { P::midiTune, Mt::follow }, { P::noteStrike, 0.9f }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::C }, { P::bdOctave, 3 }, { P::bdMix, 0.55f }, { P::bdDecay, 4.0f }, { P::bdGlide, 0.0f },
+          { P::ecOn, on }, { P::ecDiv, Div::d4D }, { P::ecMix, 0.2f }, { P::ecFeedback, 0.3f } } });
+    v.push_back ({ "Glide Glass", "Playable",
+        "Bowed glass that glides from note to note as you play a melody. Pads and vocals sing along with it.",
+        { { P::bdMaterial, Mat::glass }, { P::midiTune, Mt::follow }, { P::noteStrike, 0.25f }, { P::bdExcite, Ex::noise },
+          { P::bdRoot, Note::E }, { P::bdOctave, 4 }, { P::bdMix, 0.5f }, { P::bdDecay, 3.0f }, { P::bdGlide, 250.0f },
+          { P::lqOn, on }, { P::lqRipple, 0.3f }, { P::lqMix, 0.3f }, { P::spOn, on }, { P::spMix, 0.3f }, { P::spDecay, 5.0f } } });
+    v.push_back ({ "Struck Stone Keys", "Playable",
+        "Stone bars under your fingers: every MIDI note strikes the slab at full weight.",
+        { { P::bdMaterial, Mat::stone }, { P::midiTune, Mt::follow }, { P::noteStrike, 1.0f }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::G }, { P::bdOctave, 3 }, { P::bdMix, 0.7f }, { P::bdDecay, 1.4f }, { P::bdGlide, 0.0f },
+          { P::spOn, on }, { P::spMix, 0.18f }, { P::spDecay, 1.6f } } });
+    v.push_back ({ "Held Chord Choir", "Playable",
+        "Hold a chord and a clay jar sings it back as a muffled choir, shaped by your sound.",
+        { { P::bdMaterial, Mat::clay }, { P::midiTune, Mt::chord }, { P::noteStrike, 0.3f }, { P::bdExcite, Ex::noise },
+          { P::bdTune, Tun::chord }, { P::bdChord, Ch::add9 }, { P::bdMix, 0.5f }, { P::bdDecay, 2.5f },
+          { P::lqOn, on }, { P::lqRipple, 0.4f }, { P::lqMix, 0.4f }, { P::lqSlosh, 0.15f }, { P::spOn, on }, { P::spMix, 0.25f } } });
+    v.push_back ({ "Kalimba Box", "Playable",
+        "A wooden kalimba box you play from MIDI: short, warm and plucky.",
+        { { P::bdMaterial, Mat::wood }, { P::midiTune, Mt::follow }, { P::noteStrike, 0.9f }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::A }, { P::bdOctave, 4 }, { P::bdMix, 0.6f }, { P::bdDecay, 1.2f }, { P::bdModes, 8 }, { P::bdGlide, 0.0f },
+          { P::spOn, on }, { P::spMix, 0.15f }, { P::spDecay, 1.2f } } });
+
+    // ======================================================================= 1.1: Key Rings (sidechain)
+    v.push_back ({ "Kick Rings Bell", "Key Rings",
+        "Send your kick to the Key input: every kick rings a tuned bell on this track. With no sidechain, the track rings it.",
+        { { P::bdMaterial, Mat::bronze }, { P::ringFrom, Ring::key }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::A }, { P::bdOctave, 2 }, { P::bdMix, 0.4f }, { P::bdDecay, 2.5f },
+          { P::spOn, on }, { P::spMix, 0.2f }, { P::spDecay, 3.0f } } });
+    v.push_back ({ "Drums Ring the Glass", "Key Rings",
+        "Put this on a pad and send the drums to the Key input: each hit rings the pad's glass in a minor chord.",
+        { { P::bdMaterial, Mat::glass }, { P::ringFrom, Ring::key }, { P::bdExcite, Ex::transients },
+          { P::bdTune, Tun::chord }, { P::bdChord, Ch::minor }, { P::bdRoot, Note::C }, { P::bdOctave, 4 },
+          { P::bdMix, 0.45f }, { P::bdDecay, 2.0f }, { P::spOn, on }, { P::spMix, 0.25f } } });
+    v.push_back ({ "Vocal Rings Steel", "Key Rings",
+        "Send a vocal to the Key input: its breath bows a steel pan on this track, in key.",
+        { { P::bdMaterial, Mat::steel }, { P::ringFrom, Ring::key }, { P::bdExcite, Ex::noise },
+          { P::bdTune, Tun::chord }, { P::bdChord, Ch::sus4 }, { P::bdRoot, Note::F }, { P::bdOctave, 3 },
+          { P::bdMix, 0.45f }, { P::bdDecay, 2.5f }, { P::spOn, on }, { P::spMix, 0.3f }, { P::spDecay, 4.0f } } });
+    v.push_back ({ "Both Into Stone", "Key Rings",
+        "This track and the Key input both ring a stone slab: two parts locked into one resonant body.",
+        { { P::bdMaterial, Mat::stone }, { P::ringFrom, Ring::both }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::D }, { P::bdOctave, 3 }, { P::bdMix, 0.45f }, { P::bdDecay, 1.6f },
+          { P::spOn, on }, { P::spMix, 0.2f }, { P::spDecay, 2.0f } } });
+    v.push_back ({ "Sidechain Gong", "Key Rings",
+        "A deep iron gong struck by whatever you send to the Key input. Huge on drops.",
+        { { P::bdMaterial, Mat::iron }, { P::ringFrom, Ring::key }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::E }, { P::bdOctave, 2 }, { P::bdMix, 0.45f }, { P::bdDecay, 6.0f }, { P::poLowCut, 80.0f },
+          { P::spOn, on }, { P::spMix, 0.3f }, { P::spDecay, 6.0f }, { P::spSize, 0.85f } } });
+    v.push_back ({ "Hats Ring Crystal", "Key Rings",
+        "Send hi-hats to the Key input: they sprinkle high crystal chimes over this track.",
+        { { P::bdMaterial, Mat::crystal }, { P::ringFrom, Ring::key }, { P::bdExcite, Ex::transients },
+          { P::bdRoot, Note::B }, { P::bdOctave, 5 }, { P::bdMix, 0.4f }, { P::bdDecay, 3.0f }, { P::bdBright, 0.3f },
+          { P::ecOn, on }, { P::ecDiv, Div::d8 }, { P::ecMix, 0.2f }, { P::ecFeedback, 0.35f }, { P::ecPingPong, on } } });
 
     return v;
 }
